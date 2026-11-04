@@ -2,6 +2,7 @@ from pallas_plugin_draw.image_api import (
     cffi_error_is_timeout,
     effective_request_timeout,
     httpx_cap_after_cffi_timeout,
+    is_eof_failure,
     request_timeout_for_backend_attempt,
     request_timeout_for_deadline,
 )
@@ -10,6 +11,14 @@ from pallas_plugin_draw.image_api import (
 def test_cffi_error_is_timeout_curl_28() -> None:
     err = "Failed to perform, curl: (28) Operation timed out after 180000 milliseconds"
     assert cffi_error_is_timeout(RuntimeError(err))
+
+
+def test_eof_failure_uses_error_fields_and_word_boundaries() -> None:
+    assert is_eof_failure(RuntimeError("unexpected EOF while reading"))
+    assert is_eof_failure('{"error":{"message":"EOF from upstream"}}')
+    assert not is_eof_failure(ReferenceError("typeOf is not defined"))
+    assert not is_eof_failure("request id eof123")
+    assert not is_eof_failure('{"request_id":"EOF","data":"image"}')
 
 
 def test_effective_request_timeout_capped_by_remaining() -> None:
@@ -53,10 +62,7 @@ def test_request_timeout_for_backend_attempt_primary_reserves_fallback_budget() 
     )
     # 预留 20s 给备线；同时仍受 request_timeout 上限约束。
     assert cap == min(effective_request_timeout(480.0), 460.0)
-    assert (
-        cap < effective_request_timeout(480.0)
-        or effective_request_timeout(480.0) <= 460.0
-    )
+    assert cap < effective_request_timeout(480.0) or effective_request_timeout(480.0) <= 460.0
 
 
 def test_request_timeout_for_backend_attempt_fallback_splits_budget() -> None:
@@ -74,9 +80,7 @@ def test_request_timeout_for_backend_attempt_fallback_respects_hard_cap(
 ) -> None:
     from pallas_plugin_draw.config import image_gen_config
 
-    monkeypatch.setattr(
-        image_gen_config._c, "pallas_image_backend_attempt_timeout", 45.0
-    )
+    monkeypatch.setattr(image_gen_config._c, "pallas_image_backend_attempt_timeout", 45.0)
     cap = request_timeout_for_backend_attempt(
         240.0,
         backends_remaining=2,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -11,6 +12,7 @@ from nonebot import logger
 from nonebot.exception import FinishedException
 from pallas.api.logging import format_plugin_event
 from pallas.api.messages import (
+    extract_upstream_error_fields,
     http_body_rejects_response_format,
     http_status_should_skip_backend,
     http_status_should_try_next_param,
@@ -31,6 +33,7 @@ from .draw_usage_store import bump_pallas_draw_usage
 from .image_api import (
     CffiRequestsError,
     image_api_body_issue_label,
+    is_eof_failure,
     optional_message_at_user,
     reply_from_image_api_json,
     request_timeout_for_backend_attempt,
@@ -40,6 +43,20 @@ from .replies import DRAW_VAGUE_REPLY
 from .runtime_state import image_gen_semaphore
 
 _AT_USER_UNSET: Any = object()
+_SAFETY_ERROR_CODES = frozenset({
+    "content_policy_violation",
+    "content_filter",
+    "content_policy",
+    "moderation_blocked",
+    "safety_system",
+    "prompt_blocked",
+})
+_SAFETY_REJECTION_RE = re.compile(
+    r"内容(?:违规|审核)|安全审核|审核(?:拒绝|未通过|不通过)|"
+    r"(?:content\s*policy|moderation|safety(?:\s*(?:system|policy|filter|review))?).{0,40}"
+    r"(?:violation|blocked|rejected|denied|failed)",
+    re.IGNORECASE,
+)
 
 
 class DrawDeadline:
@@ -108,6 +125,47 @@ def format_transport_error(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc!r}"
 
 
+def eof_retry_timeout_cap(
+    deadline: DrawDeadline,
+    *,
+    backends_remaining: int,
+    param_attempts_remaining: int,
+    primary_backend: bool,
+) -> float | None:
+    remaining = deadline.remaining_seconds()
+    if remaining < 1.0:
+        return None
+    return min(
+        remaining,
+        request_timeout_for_backend_attempt(
+            remaining,
+            backends_remaining=backends_remaining,
+            param_attempts_remaining=param_attempts_remaining,
+            primary_backend=primary_backend,
+        ),
+    )
+
+
+def log_eof_retry(bot_id: int, op: str, backend_label: str, group_id: int) -> None:
+    logger.warning(
+        "Bot [{}] is retrying drawing [{}] once after an EOF failure via backend [{}] "
+        "in group [{}]; the upstream may already have processed it, so duplicate charging is possible",
+        bot_id,
+        op,
+        backend_label,
+        group_id,
+    )
+
+
+def is_explicit_safety_rejection(body_text: str) -> bool:
+    message, code, err_type = extract_upstream_error_fields(body_text)
+    return bool(
+        code in _SAFETY_ERROR_CODES
+        or err_type in _SAFETY_ERROR_CODES
+        or (message and _SAFETY_REJECTION_RE.search(message))
+    )
+
+
 def resolve_reply_at_user_id(user_id: int, at_user_id: Any) -> int | None:
     """未显式传入时默认 @ user_id；显式 None 表示不 @（如私聊）。"""
     if at_user_id is _AT_USER_UNSET:
@@ -138,11 +196,15 @@ async def run_backend_param_attempts(
     last_body_holder: list[str],
     last_status_holder: list[int],
     edits_abort_holder: list[bool] | None = None,
+    eof_retry_holder: list[bool] | None = None,
+    post_retry_request: PostRequestFn | None = None,
     paid_afdian: bool = False,
     at_user_id: int | None = _AT_USER_UNSET,
 ) -> bool:
     """按 backend × 参数组合请求；成功发图返回 True。"""
     reply_at = resolve_reply_at_user_id(user_id, at_user_id)
+    if eof_retry_holder is None:
+        eof_retry_holder = [False]
     for idx, backend in enumerate(backends):
         if deadline.expired():
             raise DrawTotalTimeoutError
@@ -189,19 +251,61 @@ async def run_backend_param_attempts(
                 f"{req_timeout_cap:.0f}",
             )
             req_started = time.perf_counter()
-            try:
-                async with image_gen_semaphore:
-                    status, body_text = await post_request(backend, req_opts, req_timeout_cap)
-            except DrawTotalTimeoutError:
-                raise
-            except (
-                FinishedException,
-                httpx.TimeoutException,
-                httpx.ConnectError,
-                httpx.HTTPError,
-                CffiRequestsError,
-                RuntimeError,
-            ) as e:
+            request_error: BaseException | None = None
+            status, body_text = 0, ""
+            for request_attempt in range(2):
+                try:
+                    async with image_gen_semaphore:
+                        request_fn = post_retry_request if request_attempt and post_retry_request else post_request
+                        status, body_text = await request_fn(backend, req_opts, req_timeout_cap)
+                except DrawTotalTimeoutError:
+                    raise
+                except (
+                    FinishedException,
+                    httpx.TimeoutException,
+                    httpx.ConnectError,
+                    httpx.HTTPError,
+                    CffiRequestsError,
+                    OSError,
+                    RuntimeError,
+                ) as e:
+                    retry_timeout = (
+                        eof_retry_timeout_cap(
+                            deadline,
+                            backends_remaining=len(backends) - idx,
+                            param_attempts_remaining=len(param_attempts) - opt_idx,
+                            primary_backend=(idx == 0),
+                        )
+                        if request_attempt == 0 and not eof_retry_holder[0] and is_eof_failure(e)
+                        else None
+                    )
+                    if retry_timeout is not None:
+                        eof_retry_holder[0] = True
+                        log_eof_retry(bot_id, op, backend.label, group_id)
+                        req_timeout_cap = retry_timeout
+                        continue
+                    request_error = e
+                    break
+
+                retry_timeout = (
+                    eof_retry_timeout_cap(
+                        deadline,
+                        backends_remaining=len(backends) - idx,
+                        param_attempts_remaining=len(param_attempts) - opt_idx,
+                        primary_backend=(idx == 0),
+                    )
+                    if request_attempt == 0 and status == 500 and not eof_retry_holder[0] and is_eof_failure(body_text)
+                    else None
+                )
+                if retry_timeout is not None:
+                    eof_retry_holder[0] = True
+                    log_eof_retry(bot_id, op, backend.label, group_id)
+                    req_timeout_cap = retry_timeout
+                    continue
+                break
+
+            if request_error is not None:
+                e = request_error
                 err_text = format_transport_error(e)
                 # 传输层失败（超时/断连等）优先切备线，避免主网关参数重试耗尽总超时。
                 if has_more_backend:
@@ -216,6 +320,14 @@ async def run_backend_param_attempts(
                         backend.label,
                         group_id,
                         err_text,
+                    )
+                    break
+                if is_eof_failure(e) and eof_retry_holder[0]:
+                    logger.warning(
+                        "Bot [{}] exhausted its only EOF retry for drawing [{}] in group [{}]",
+                        bot_id,
+                        op,
+                        group_id,
                     )
                     break
                 if has_more_opts:
@@ -323,7 +435,7 @@ async def run_backend_param_attempts(
                 if has_more_opts:
                     continue
                 break
-            if http_status_should_skip_backend(status):
+            if http_status_should_skip_backend(status) or upstream_error_should_skip_backend(body_text):
                 skip_backend = True
                 if op == "edits" and http_status_edits_unsupported(status) and edits_abort_holder is not None:
                     edits_abort_holder[0] = True
@@ -354,6 +466,14 @@ async def run_backend_param_attempts(
                         body_text[:500],
                     )
                 break
+            if status == 400 and is_explicit_safety_rejection(body_text):
+                await matcher.finish(
+                    optional_message_at_user(
+                        reply_at,
+                        user_failure_reply(body_text, vague_reply=DRAW_VAGUE_REPLY),
+                    )
+                )
+                return True
             if status == 400 and http_body_rejects_response_format(body_text):
                 skip_backend = True
                 if still_retrying:

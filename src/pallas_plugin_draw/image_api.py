@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -122,6 +123,33 @@ def request_timeout_for_backend_attempt(
 def cffi_error_is_timeout(exc: BaseException) -> bool:
     msg = str(exc).lower()
     return "(28)" in msg or "timed out" in msg or "timeout" in msg
+
+
+_EOF_FAILURE_RE = re.compile(
+    r"\b(?:eof|end of file|end of stream|end of response|incomplete chunked read|"
+    r"incomplete message body|incomplete read|peer closed connection|"
+    r"server disconnected without sending a response|transfer closed with outstanding read data)\b",
+    re.IGNORECASE,
+)
+
+
+def is_eof_failure(value: str | BaseException) -> bool:
+    if isinstance(value, BaseException):
+        message = str(value)
+    else:
+        try:
+            data = json.loads(value)
+        except (TypeError, json.JSONDecodeError):
+            message = value
+        else:
+            error = data.get("error") if isinstance(data, dict) else None
+            if isinstance(error, dict):
+                message = " ".join(str(error.get(key) or "") for key in ("message", "type", "code"))
+            elif isinstance(error, str):
+                message = error
+            else:
+                message = ""
+    return bool(_EOF_FAILURE_RE.search(message))
 
 
 def httpx_cap_after_cffi_timeout(req_timeout_cap: float | None) -> float | None:
@@ -275,9 +303,18 @@ async def post_generations_with_transport(
     payload: dict[str, object],
     *,
     req_timeout_cap: float | None = None,
+    eof_retry: bool = False,
 ) -> tuple[int, str]:
     mode = effective_http_transport()
     cfg = image_gen_config
+    if eof_retry and mode == "auto" and (cfg.tls_impersonate or "").strip():
+        return await httpx_post_generations(
+            client,
+            url,
+            headers,
+            payload,
+            req_timeout_cap=req_timeout_cap,
+        )
     if mode == "curl":
         return await curl_post_generations(url, headers, payload, req_timeout_cap=req_timeout_cap)
     if mode == "httpx":
@@ -289,6 +326,8 @@ async def post_generations_with_transport(
         try:
             return await curl_cffi_post_generations(url, headers, payload, req_timeout_cap=tcap)
         except (CffiRequestsError, OSError, ValueError) as e:
+            if is_eof_failure(e):
+                raise
             ret = await try_httpx_after_cffi_timeout(
                 e,
                 tcap,
@@ -463,10 +502,20 @@ async def post_edits_with_transport(
     *,
     options: ImageGenRequestOptions | None = None,
     req_timeout_cap: float | None = None,
+    eof_retry: bool = False,
 ) -> tuple[int, str]:
     mode = effective_http_transport()
     cfg = image_gen_config
     tcap = req_timeout_cap
+    if eof_retry and mode == "auto" and (cfg.tls_impersonate or "").strip():
+        return await httpx_post_edits(
+            client,
+            image_blobs,
+            prompt,
+            backend,
+            options=options,
+            req_timeout_cap=tcap,
+        )
     if mode == "curl":
         return await curl_post_edits(image_blobs, prompt, backend, options=options, req_timeout_cap=tcap)
     if mode == "httpx":
@@ -477,6 +526,8 @@ async def post_edits_with_transport(
         try:
             return await curl_cffi_post_edits(image_blobs, prompt, backend, options=options, req_timeout_cap=tcap)
         except (CffiRequestsError, OSError, ValueError) as e:
+            if is_eof_failure(e):
+                raise
             ret = await try_httpx_after_cffi_timeout(
                 e,
                 tcap,

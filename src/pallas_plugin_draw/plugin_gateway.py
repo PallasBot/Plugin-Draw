@@ -57,6 +57,7 @@ async def run_plugin_gateway_draw(
     default_prompt = (cfg.default_edit_prompt or "生成图像").strip()
     last_body: list[str] = [""]
     last_status: list[int] = [0]
+    eof_retry_holder = [False]
 
     ref_dl_timeout = min(
         cfg.ref_download_timeout,
@@ -101,6 +102,8 @@ async def run_plugin_gateway_draw(
                 backend: ImageApiBackend,
                 req_opts: ImageGenRequestOptions,
                 req_timeout_cap: float,
+                *,
+                eof_retry: bool = False,
             ) -> tuple[int, str]:
                 return await post_edits_with_transport(
                     http_client,
@@ -109,7 +112,15 @@ async def run_plugin_gateway_draw(
                     backend,
                     options=req_opts,
                     req_timeout_cap=req_timeout_cap,
+                    eof_retry=eof_retry,
                 )
+
+            async def retry_edits(
+                backend: ImageApiBackend,
+                req_opts: ImageGenRequestOptions,
+                req_timeout_cap: float,
+            ) -> tuple[int, str]:
+                return await post_edits(backend, req_opts, req_timeout_cap, eof_retry=True)
 
             if await run_backend_param_attempts(
                 matcher,
@@ -127,6 +138,8 @@ async def run_plugin_gateway_draw(
                 last_body_holder=last_body,
                 last_status_holder=last_status,
                 edits_abort_holder=edits_abort,
+                eof_retry_holder=eof_retry_holder,
+                post_retry_request=retry_edits,
                 paid_afdian=paid_credit,
             ):
                 return True
@@ -150,6 +163,8 @@ async def run_plugin_gateway_draw(
         backend: ImageApiBackend,
         req_opts: ImageGenRequestOptions,
         req_timeout_cap: float,
+        *,
+        eof_retry: bool = False,
     ) -> tuple[int, str]:
         gen_ep = image_gen_endpoint(backend)
         headers = image_gen_auth_headers_json(backend)
@@ -166,7 +181,15 @@ async def run_plugin_gateway_draw(
             headers,
             payload,
             req_timeout_cap=req_timeout_cap,
+            eof_retry=eof_retry,
         )
+
+    async def retry_generations(
+        backend: ImageApiBackend,
+        req_opts: ImageGenRequestOptions,
+        req_timeout_cap: float,
+    ) -> tuple[int, str]:
+        return await post_generations(backend, req_opts, req_timeout_cap, eof_retry=True)
 
     if await run_backend_param_attempts(
         matcher,
@@ -183,6 +206,8 @@ async def run_plugin_gateway_draw(
         post_request=post_generations,
         last_body_holder=last_body,
         last_status_holder=last_status,
+        eof_retry_holder=eof_retry_holder,
+        post_retry_request=retry_generations,
         paid_afdian=paid_credit,
     ):
         return True
