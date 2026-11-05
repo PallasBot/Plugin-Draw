@@ -3,10 +3,11 @@
 本文件依据 git tag 历史整理，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 新提交合入后请在 `## [Unreleased]` 下记录，发布时随版本 tag 归档。
 
-## [Unreleased]
+## [4.1.17] - 2026-11-06
 
-- feat(stats): 按图像 API usage token 与主线路单价统计画图费用
-- chore(deps): 声明 anyio、msgpack、multidict 运行时安全下限
+- 图像接口提供 token 用量时，按主线路单价统计画图费用
+- 画图遇到 EOF 断连时，在总超时预算内最多重试一次；明确的内容安全拒绝不再无效重试
+- 更新运行依赖的安全版本下限
 
 ## [4.1.16] - 2026-08-14
 
