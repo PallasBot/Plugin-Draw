@@ -8,15 +8,35 @@ import pytest
 from pallas_plugin_draw.ai_runtime_client import (
     build_image_request_payload,
     generate_image_via_ai_service,
+    image_result_from_body,
     reference_urls_for_payload,
     should_use_task_mode,
 )
+from pallas_plugin_draw.replies import DRAW_VAGUE_REPLY
 
 
 def test_reference_urls_for_payload_keeps_http_and_data_urls() -> None:
     data_url = "data:image/png;base64,abc"
     http_url = "https://gchat.qpic.cn/x"
     assert reference_urls_for_payload([data_url, http_url]) == [data_url, http_url]
+
+
+def test_image_result_falls_back_to_vague_reply_for_internal_errors() -> None:
+    assert image_result_from_body({"result_state": "accepted"}).reply_text == DRAW_VAGUE_REPLY
+    assert (
+        image_result_from_body({
+            "result_state": "failed",
+            "error": {"message": "upstream timeout at http://internal", "code": "internal_error"},
+        }).reply_text
+        == DRAW_VAGUE_REPLY
+    )
+    assert (
+        image_result_from_body({
+            "result_state": "failed",
+            "error": {"message": "内容违规", "code": "content_policy_violation"},
+        }).reply_text
+        == "内容违规"
+    )
 
 
 def test_should_use_task_mode_for_any_reference_or_long_timeout() -> None:
@@ -45,23 +65,21 @@ def test_build_image_request_payload_includes_gateway_backends() -> None:
     from pallas_plugin_draw.ai_runtime_client import gateway_payload_from_backends
     from pallas_plugin_draw.config import ImageApiBackend
 
-    gateway = gateway_payload_from_backends(
-        [
-            ImageApiBackend(
-                base_url="https://aigateway.example/",
-                api_key="sk-a",
-                model="gpt-image-2",
-                label="primary",
-            ),
-            ImageApiBackend(
-                base_url="https://packy.example/",
-                api_key="sk-b",
-                model="gpt-image-2",
-                label="fallback-0",
-                omit_response_format=True,
-            ),
-        ]
-    )
+    gateway = gateway_payload_from_backends([
+        ImageApiBackend(
+            base_url="https://aigateway.example/",
+            api_key="sk-a",
+            model="gpt-image-2",
+            label="primary",
+        ),
+        ImageApiBackend(
+            base_url="https://packy.example/",
+            api_key="sk-b",
+            model="gpt-image-2",
+            label="fallback-0",
+            omit_response_format=True,
+        ),
+    ])
     payload = build_image_request_payload(
         request_id="req-gw",
         bot_id=1,

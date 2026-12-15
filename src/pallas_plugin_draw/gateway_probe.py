@@ -188,10 +188,8 @@ async def probe_single_backend(
             )
         except httpx.ConnectError:
             last_error = "连接失败"
-        except RuntimeError as e:
-            last_error = str(e)[:120]
         except Exception as e:  # noqa: BLE001
-            last_error = str(e)[:120]
+            last_error = "不可用"
             logger.debug("网关探测失败，站点 [{}]、地址 [{}]：{}", backend.label, url, e)
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     if last_status is not None:

@@ -229,7 +229,7 @@ async def pallas_draw_handle(bot: Bot, event: GroupMessageEvent, args: Message =
         await pallas_draw.finish(
             message_at_user(
                 user_id,
-                "牛牛画画未配置：请设置 draw 的 base_url、api_key、model，或配置 api_backends",
+                "画画功能还没配置好，请联系管理员。",
             )
         )
 
@@ -284,9 +284,7 @@ async def pallas_draw_handle(bot: Bot, event: GroupMessageEvent, args: Message =
         await pallas_draw.finish(
             message_at_user(
                 user_id,
-                "请说明想画什么，例如：牛牛画画 一只穿斗篷的羊。\n"
-                "也可附带一张或多张参考图"
-                "或回复一条带图的消息后再发「牛牛画画」 做图生图。",
+                "想画什么？例如：牛牛画画 一只小羊。\n也可以附上参考图，或回复带图消息再发「牛牛画画」。",
             )
         )
 

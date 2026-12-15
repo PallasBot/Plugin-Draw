@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import time
 import uuid
 from dataclasses import dataclass
 
 import httpx
+from nonebot import logger
+from pallas.api.messages import user_failure_reply
 from pallas.api.platform import get_llm_config, llm_server_base_url
 
 from .replies import DRAW_VAGUE_REPLY
@@ -125,19 +128,25 @@ def build_image_request_payload(
     }
 
 
+def reply_from_error_body(body: dict | None) -> str:
+    if not isinstance(body, dict) or not isinstance(body.get("error"), dict):
+        return DRAW_VAGUE_REPLY
+    payload = json.dumps({"error": body["error"]}, ensure_ascii=False)
+    return user_failure_reply(payload, vague_reply=DRAW_VAGUE_REPLY)
+
+
 def image_result_from_body(body: dict) -> AiImageResult:
     result_state = str(body.get("result_state") or "").strip().lower()
     if result_state == "accepted":
         task_id = str(body.get("task_id") or "").strip()
         if not task_id:
-            return AiImageResult(ok=False, reply_text="AI 任务已受理但缺少 task_id")
+            logger.warning("AI image task was accepted without a task_id")
+            return AiImageResult(ok=False)
         return AiImageResult(ok=False, reply_text=f"__task__:{task_id}")
     if result_state != "success":
         return AiImageResult(
             ok=False,
-            reply_text=str(
-                (((body.get("error") or {}) if isinstance(body, dict) else {}).get("message")) or DRAW_VAGUE_REPLY
-            ),
+            reply_text=reply_from_error_body(body),
             provider_id=str(body.get("provider_id") or "") or None,
             backend_id=str(body.get("backend_id") or "") or None,
         )
@@ -175,7 +184,8 @@ async def poll_image_task_result(
             )
             response.raise_for_status()
         except httpx.HTTPError as exc:
-            return AiImageResult(ok=False, reply_text=str(exc)[:200] or DRAW_VAGUE_REPLY)
+            logger.warning("AI image task polling failed: {}", str(exc)[:200])
+            return AiImageResult(ok=False)
 
         body = response.json()
         state = str(body.get("state") or "").strip().lower()
@@ -197,13 +207,10 @@ async def poll_image_task_result(
                 backend_id=str(body.get("backend_id") or "") or None,
             )
         if state in {"failed", "cancelled"}:
-            err = body.get("error") if isinstance(body, dict) else None
-            message = DRAW_VAGUE_REPLY
-            if isinstance(err, dict):
-                message = str(err.get("message") or message)
-            return AiImageResult(ok=False, reply_text=message)
+            return AiImageResult(ok=False, reply_text=reply_from_error_body(body))
         await asyncio.sleep(poll_interval)
-    return AiImageResult(ok=False, reply_text="AI 画图任务等待超时")
+    logger.warning("AI image task [{}] polling timed out", task_id)
+    return AiImageResult(ok=False)
 
 
 async def generate_image_via_ai_service(
@@ -257,11 +264,13 @@ async def generate_image_via_ai_service(
         if use_task_mode:
             await TaskManager.remove_task(request_id)
         detail = exc.response.text[:200] if exc.response is not None else str(exc)
-        return AiImageResult(ok=False, reply_text=detail or DRAW_VAGUE_REPLY)
+        logger.warning("AI image request failed with HTTP error: {}", detail[:200])
+        return AiImageResult(ok=False)
     except httpx.HTTPError as exc:
         if use_task_mode:
             await TaskManager.remove_task(request_id)
-        return AiImageResult(ok=False, reply_text=str(exc)[:200] or DRAW_VAGUE_REPLY)
+        logger.warning("AI image request failed: {}", str(exc)[:200])
+        return AiImageResult(ok=False)
 
     body = response.json()
     if use_task_mode:
@@ -274,13 +283,9 @@ async def generate_image_via_ai_service(
                 backend_id=str(body.get("backend_id") or "") or None,
             )
         await TaskManager.remove_task(request_id)
-        err = body.get("error") if isinstance(body, dict) else None
-        message = DRAW_VAGUE_REPLY
-        if isinstance(err, dict):
-            message = str(err.get("message") or message)
         return AiImageResult(
             ok=False,
-            reply_text=message,
+            reply_text=reply_from_error_body(body),
             provider_id=str(body.get("provider_id") or "") or None,
             backend_id=str(body.get("backend_id") or "") or None,
         )
