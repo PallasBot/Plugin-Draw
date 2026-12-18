@@ -426,6 +426,73 @@ async def test_draw_observation_storage_failure_does_not_change_delivery(observe
 
 
 @pytest.mark.asyncio
+async def test_draw_observation_stall_does_not_block_delivery(observed_draw, monkeypatch):
+    import asyncio
+
+    from pallas.api import platform
+
+    mod, matcher, events = observed_draw
+
+    async def stall(request_id, **identity):
+        events.append((request_id, identity))
+        await asyncio.Event().wait()
+
+    begin = AsyncMock(side_effect=stall)
+    finish = AsyncMock(side_effect=stall)
+    monkeypatch.setattr(platform, "begin_local_draw_observation", begin)
+    monkeypatch.setattr(platform, "finish_local_draw_observation", finish)
+
+    async def send(*args):
+        await matcher.send("image")
+        return True
+
+    execute = AsyncMock(side_effect=send)
+    monkeypatch.setattr(mod, "pallas_draw_execute", execute)
+    await asyncio.wait_for(_run_observed(mod, matcher), timeout=3)
+    execute.assert_awaited_once()
+    matcher.send.assert_awaited_once_with("image")
+    begin.assert_awaited_once()
+    finish.assert_awaited_once()
+    assert begin.await_args.args == finish.await_args.args
+    assert finish.await_args.kwargs["succeeded"] is True
+    mod.refund_draw_group_cooldown.assert_not_awaited()
+    mod.release_draw_pending_slot.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["begin", "finish"])
+async def test_draw_observation_external_cancellation_propagates(observed_draw, monkeypatch, operation):
+    import asyncio
+
+    from pallas.api import platform
+
+    mod, matcher, events = observed_draw
+    entered = asyncio.Event()
+
+    async def stall(request_id, **identity):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(platform, f"{operation}_local_draw_observation", stall)
+
+    async def send(*args):
+        await matcher.send("image")
+        return True
+
+    execute = AsyncMock(side_effect=send)
+    monkeypatch.setattr(mod, "pallas_draw_execute", execute)
+    task = asyncio.create_task(_run_observed(mod, matcher))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert execute.await_count == (1 if operation == "finish" else 0)
+    assert matcher.send.await_count == (1 if operation == "finish" else 0)
+    assert mod.refund_draw_group_cooldown.await_count == (0 if operation == "finish" else 1)
+    mod.release_draw_pending_slot.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("send_ok", [True, False])
 async def test_draw_gateway_fallback_real_ledger_and_send(observed_draw, monkeypatch, tmp_path, send_ok):
     import base64

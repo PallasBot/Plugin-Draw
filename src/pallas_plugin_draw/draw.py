@@ -332,7 +332,10 @@ async def observe_local_draw(operation: str, request_id: str, **fields) -> None:
     try:
         observe = getattr(platform, operation, None)
         if callable(observe):
-            await observe(request_id, **fields)
+            # Bound ledger overhead independently of the gateway timeout.
+            # External cancellation still propagates; a running file write may finish later.
+            async with asyncio.timeout(1):
+                await observe(request_id, **fields)
     except Exception:
         # Don't propagate storage errors or log possibly sensitive exception details.
         log_rate_limited(logger, "warning", "draw.observation_failed", "Draw task observation unavailable")
