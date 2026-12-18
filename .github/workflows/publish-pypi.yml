@@ -21,6 +21,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify minimum Bot release
+        run: bash .github/check-bot-release.sh
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 

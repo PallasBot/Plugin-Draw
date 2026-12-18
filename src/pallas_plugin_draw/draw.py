@@ -502,7 +502,15 @@ async def run_pallas_draw_queued(
                         failure_class=None if image_sent is True else "task_failed",
                     )
             except asyncio.CancelledError:
-                result = "cancelled"
+                if not image_sent:
+                    result = "cancelled"
+                    await observe_local_draw(
+                        "finish_local_draw_observation",
+                        request_id,
+                        **identity,
+                        succeeded=False,
+                        failure_class="cancelled",
+                    )
                 raise
             finally:
                 logger.info("Draw request [{}] ended result={}", request_id, result)

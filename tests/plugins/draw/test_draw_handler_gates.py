@@ -388,13 +388,10 @@ async def test_draw_observation_preserves_exception_and_cleanup(observed_draw, m
             await _run_observed(mod, matcher)
     else:
         await _run_observed(mod, matcher)
-    if failure == "cancelled":
-        assert [event[0] for event in events] == ["begin"]
-    else:
-        assert [event[0] for event in events] == ["begin", "finish"]
-        assert events[-1][2]["succeeded"] is False
-        assert events[-1][2]["failure_class"] == ("timeout" if failure == "timeout" else "task_failed")
-        assert "private" not in str(events[-1])
+    assert [event[0] for event in events] == ["begin", "finish"]
+    assert events[-1][2]["succeeded"] is False
+    assert events[-1][2]["failure_class"] == (failure if failure in {"timeout", "cancelled"} else "task_failed")
+    assert "private" not in str(events[-1])
     assert matcher.finish.await_count == (1 if failure == "timeout" else 0)
     assert matcher.send.await_count == (1 if failure == "exception" else 0)
     mod.refund_draw_group_cooldown.assert_awaited_once()

@@ -15,7 +15,7 @@
 
 ## 安装方式
 
-需已安装 [Pallas-Bot](https://github.com/PallasBot/Pallas-Bot) **≥ 4.0**。
+最低支持 [Pallas-Bot v4.5.0](https://github.com/PallasBot/Pallas-Bot/releases/tag/v4.5.0)（`d9b0e687`）。直连画画可独立运行。媒体任务展示和即时显示「已取消」需要本地观测接口，预计随 Bot v4.6.0 提供。完整提交号见 [兼容性清单](release-manifest.json)。
 
 推荐直接在控制台插件商店安装，或在本体项目中执行：
 
