@@ -155,6 +155,8 @@ async def test_draw_handle_skips_entire_command_when_message_scrub_blocked(monke
 
 @pytest.mark.asyncio
 async def test_draw_handle_same_bot_duplicate_event_only_cheers_once(monkeypatch):
+    from collections import deque
+    from pallas.core.platform.multi_bot import dedup
     from pallas.core.platform.shard.registry import config as shard_cfg
     from pallas_plugin_draw import draw as mod
     from pallas_plugin_draw.config import ImageApiBackend
@@ -179,14 +181,22 @@ async def test_draw_handle_same_bot_duplicate_event_only_cheers_once(monkeypatch
     async def fake_send(message):
         sent.append(str(message))
 
-    async def fake_run_queued(*_args, **_kwargs):
-        queued.append("queued")
+    async def fake_run_queued(*_args, reservation, **_kwargs):
+        reservation.started = True
+        await reservation.cleanup(image_sent=True)
+
+    import asyncio
+    create_task = asyncio.create_task
+    tasks = []
 
     def fake_create_task(coro, *, name=None):
-        coro.close()
         queued.append(name or "task")
-        return SimpleNamespace()
+        task = create_task(coro, name=name)
+        tasks.append(task)
+        return task
 
+    monkeypatch.setattr(dedup, "_group_message_once_keys", set())
+    monkeypatch.setattr(dedup, "_group_message_once_order", deque())
     monkeypatch.setattr(shard_cfg, "is_sharding_active", lambda: False)
     monkeypatch.setattr(mod, "draw_group_allowed", lambda _gid: True)
     monkeypatch.setattr(mod, "draw_group_cooldown_ready", AsyncMock(return_value=True))
@@ -197,7 +207,7 @@ async def test_draw_handle_same_bot_duplicate_event_only_cheers_once(monkeypatch
     )
     monkeypatch.setattr(mod, "draw_should_count_usage", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(mod, "SUPERUSER", AsyncMock(return_value=False))
-    monkeypatch.setattr(mod, "acquire_draw_pending_slot", AsyncMock(return_value=True))
+    monkeypatch.setattr(mod, "acquire_draw_pending_slot", AsyncMock(return_value=mod.DrawPendingSlot(False)))
     monkeypatch.setattr(mod, "consume_draw_group_cooldown", AsyncMock())
     monkeypatch.setattr(mod, "run_pallas_draw_queued", fake_run_queued)
     monkeypatch.setattr(mod.asyncio, "create_task", fake_create_task)
@@ -210,12 +220,15 @@ async def test_draw_handle_same_bot_duplicate_event_only_cheers_once(monkeypatch
         SimpleNamespace(self_id="2927116873"), event, Message("小羊")
     )
 
+    await asyncio.gather(*tasks)
     assert sent == ["欢呼吧！"]
     assert queued == ["pallas_draw:934988865:1581408000"]
 
 
 @pytest.mark.asyncio
 async def test_draw_handle_same_body_different_time_cheers_twice(monkeypatch):
+    from collections import deque
+    from pallas.core.platform.multi_bot import dedup
     from pallas.core.platform.shard.registry import config as shard_cfg
     from pallas_plugin_draw import draw as mod
     from pallas_plugin_draw.config import ImageApiBackend
@@ -232,14 +245,22 @@ async def test_draw_handle_same_body_different_time_cheers_twice(monkeypatch):
     async def fake_send(message):
         sent.append(str(message))
 
-    async def fake_run_queued(*_args, **_kwargs):
-        queued.append("queued")
+    async def fake_run_queued(*_args, reservation, **_kwargs):
+        reservation.started = True
+        await reservation.cleanup(image_sent=True)
+
+    import asyncio
+    create_task = asyncio.create_task
+    tasks = []
 
     def fake_create_task(coro, *, name=None):
-        coro.close()
         queued.append(name or "task")
-        return SimpleNamespace()
+        task = create_task(coro, name=name)
+        tasks.append(task)
+        return task
 
+    monkeypatch.setattr(dedup, "_group_message_once_keys", set())
+    monkeypatch.setattr(dedup, "_group_message_once_order", deque())
     monkeypatch.setattr(shard_cfg, "is_sharding_active", lambda: False)
     monkeypatch.setattr(mod, "draw_group_allowed", lambda _gid: True)
     monkeypatch.setattr(mod, "draw_group_cooldown_ready", AsyncMock(return_value=True))
@@ -250,7 +271,7 @@ async def test_draw_handle_same_body_different_time_cheers_twice(monkeypatch):
     )
     monkeypatch.setattr(mod, "draw_should_count_usage", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(mod, "SUPERUSER", AsyncMock(return_value=False))
-    monkeypatch.setattr(mod, "acquire_draw_pending_slot", AsyncMock(return_value=True))
+    monkeypatch.setattr(mod, "acquire_draw_pending_slot", AsyncMock(return_value=mod.DrawPendingSlot(False)))
     monkeypatch.setattr(mod, "consume_draw_group_cooldown", AsyncMock())
     monkeypatch.setattr(mod, "run_pallas_draw_queued", fake_run_queued)
     monkeypatch.setattr(mod.asyncio, "create_task", fake_create_task)
@@ -280,6 +301,7 @@ async def test_draw_handle_same_body_different_time_cheers_twice(monkeypatch):
         SimpleNamespace(self_id="2927116873"), event_b, Message("小羊")
     )
 
+    await asyncio.gather(*tasks)
     assert sent == ["欢呼吧！", "欢呼吧！"]
     assert len(queued) == 2
 
@@ -317,7 +339,8 @@ def observed_draw(monkeypatch):
 
 async def _run_observed(mod, matcher):
     await mod.run_pallas_draw_queued(
-        matcher, 123, (456, 789), True, False, 789, "private prompt", ["https://example.test/private-image"]
+        matcher, 123, (456, 789), True, False, 789, "private prompt", ["https://example.test/private-image"],
+        reservation=mod.DrawQueueReservation(mod.DrawPendingSlot(False), 456, object()),
     )
 
 
@@ -566,3 +589,256 @@ async def test_draw_gateway_fallback_real_ledger_and_send(observed_draw, monkeyp
     assert "private" not in storage.read_text()
     assert not detail.get("callback_received_at")
     assert ledger.list_media_tasks(bot_id=124, capability="draw")["count"] == 0
+
+@pytest.fixture
+def queued_handler(monkeypatch):
+    import asyncio
+    from pallas_plugin_draw import draw as mod, runtime_state
+    from pallas_plugin_draw.config import get_draw_config, ImageApiBackend
+
+    old_config = get_draw_config()
+    mod.image_gen_config.reload(old_config.model_copy(update={"pallas_image_draw_max_pending": 1}))
+    monkeypatch.setattr(runtime_state, "_draw_pending", 0)
+    monkeypatch.setattr(mod, "draw_group_allowed", lambda _: True)
+    monkeypatch.setattr(mod, "draw_group_cooldown_ready", AsyncMock(return_value=True))
+    monkeypatch.setattr(mod, "is_message_scrub_blocked_async", AsyncMock(return_value=False))
+    monkeypatch.setattr(mod, "active_image_gen_settings", lambda: SimpleNamespace(api_backends=lambda: [
+        ImageApiBackend(base_url="https://example.test/", api_key="private-key", model="m", label="m")
+    ]))
+    monkeypatch.setattr(mod, "draw_should_count_usage", lambda *_: False)
+    monkeypatch.setattr(mod, "SUPERUSER", AsyncMock(return_value=False))
+    monkeypatch.setattr(mod, "pallas_draw_usage_today", lambda _: 0)
+    monkeypatch.setattr(mod, "resolve_draw_quota", lambda **_: SimpleNamespace(
+        block_message=None, count_usage=False, paid_credit=False
+    ))
+    monkeypatch.setattr(mod, "try_claim_group_message_once", AsyncMock(return_value=True))
+    monkeypatch.setattr(mod, "try_begin_group_owned_gate", AsyncMock(return_value=True))
+    monkeypatch.setattr(mod, "consume_draw_group_cooldown", AsyncMock(return_value=object()))
+    monkeypatch.setattr(mod, "refund_draw_group_cooldown", AsyncMock())
+    monkeypatch.setattr(mod.pallas_draw, "send", AsyncMock())
+    monkeypatch.setattr(mod.pallas_draw, "finish", AsyncMock(side_effect=FinishedException))
+    monkeypatch.setattr(mod, "observe_local_draw", AsyncMock())
+    monkeypatch.setattr(mod, "pallas_draw_user_locks", {})
+    monkeypatch.setattr(mod, "pallas_draw_execute", AsyncMock(return_value=True))
+    tasks = []
+    create_task = asyncio.create_task
+    def spawn(coro, *, name=None):
+        task = create_task(coro, name=name)
+        tasks.append(task)
+        return task
+    monkeypatch.setattr(mod.asyncio, "create_task", spawn)
+
+    async def handle():
+        await mod.pallas_draw_handle(SimpleNamespace(self_id="123"), _make_event(), Message("小羊"))
+
+    yield mod, runtime_state, handle, tasks
+    mod.image_gen_config.reload(old_config)
+
+
+@pytest.mark.asyncio
+async def test_pending_owner_rejection_releases_slot(queued_handler):
+    mod, runtime, handle, tasks = queued_handler
+    mod.try_begin_group_owned_gate.return_value = False
+    await handle()
+    assert runtime._draw_pending == 0
+    mod.consume_draw_group_cooldown.assert_not_awaited()
+    mod.try_begin_group_owned_gate.return_value = True
+    await handle()
+    await tasks[0]
+    assert runtime._draw_pending == 0
+    mod.pallas_draw_execute.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["full", "consume", "confirm", "create", "prestart_cancel", "running_cancel", "quota", "execute", "refund"])
+async def test_pending_faults_release_slot(queued_handler, monkeypatch, stage):
+    import asyncio
+
+    mod, runtime, handle, tasks = queued_handler
+    original_send = mod.pallas_draw.send
+    original_create = asyncio.create_task
+    consumed = mod.consume_draw_group_cooldown
+    preexisting = None
+    if stage == "full":
+        preexisting = await runtime.acquire_draw_pending_slot()
+        with pytest.raises(FinishedException):
+            await handle()
+        original_send.assert_not_awaited()
+        assert runtime._draw_pending == 1
+        await runtime.release_draw_pending_slot(preexisting)
+    elif stage in {"consume", "confirm", "create"}:
+        if stage == "consume":
+            consumed.side_effect = RuntimeError("private")
+        elif stage == "confirm":
+            original_send.side_effect = RuntimeError("private")
+        else:
+            def refuse(*args, **kwargs):
+                raise RuntimeError("private")
+            monkeypatch.setattr(asyncio, "create_task", refuse)
+        with pytest.raises(RuntimeError):
+            await handle()
+        assert mod.refund_draw_group_cooldown.await_count == (stage != "consume")
+        consumed.side_effect = None
+        original_send.side_effect = None
+        monkeypatch.setattr(asyncio, "create_task", original_create)
+    else:
+        entered = asyncio.Event()
+        if stage == "running_cancel":
+            async def execute(*args):
+                entered.set()
+                await asyncio.Event().wait()
+            mod.pallas_draw_execute.side_effect = execute
+        elif stage == "quota":
+            prior = mod.resolve_draw_quota
+            count = 0
+            def quota(**kwargs):
+                nonlocal count
+                count += 1
+                return SimpleNamespace(block_message="quota") if count == 2 else prior(**kwargs)
+            monkeypatch.setattr(mod, "resolve_draw_quota", quota)
+        elif stage == "execute":
+            mod.pallas_draw_execute.side_effect = RuntimeError("private")
+        elif stage == "refund":
+            async def cancel(*args):
+                raise asyncio.CancelledError
+            mod.pallas_draw_execute.side_effect = cancel
+            mod.refund_draw_group_cooldown.side_effect = OSError("private")
+        await handle()
+        task = tasks[0]
+        if stage == "running_cancel":
+            await asyncio.wait_for(entered.wait(), 1)
+            task.cancel()
+        elif stage == "prestart_cancel":
+            task.cancel()
+        if stage in {"running_cancel", "prestart_cancel", "refund"}:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+        # Done callback owns cleanup if coroutine never started.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert mod.refund_draw_group_cooldown.await_count == 1
+        if stage == "prestart_cancel":
+            mod.observe_local_draw.assert_not_awaited()
+        mod.pallas_draw_execute.side_effect = None
+        mod.refund_draw_group_cooldown.side_effect = None
+    assert runtime._draw_pending == 0
+    next_slot = await runtime.acquire_draw_pending_slot()
+    assert next_slot is not None
+    assert runtime._draw_pending == 1
+    await runtime.release_draw_pending_slot(next_slot)
+
+
+@pytest.mark.asyncio
+async def test_cooldown_owner_prevents_old_refund_after_new_request(monkeypatch):
+    from pallas_plugin_draw import draw as mod
+
+    refresh = AsyncMock()
+    reset = AsyncMock()
+    monkeypatch.setattr(mod, "_draw_cooldown_owners", {})
+    monkeypatch.setattr(mod, "GroupConfig", lambda *a, **kw: SimpleNamespace(
+        refresh_cooldown=refresh, reset_cooldown=reset,
+    ))
+    monkeypatch.setattr(mod, "get_command_cooldown_sec", lambda *a: 2)
+    older = await mod.consume_draw_group_cooldown(1)
+    newer = await mod.consume_draw_group_cooldown(1)
+    assert older is not None and newer is not None and older is not newer
+    await mod.refund_draw_group_cooldown(1, older)
+    reset.assert_not_awaited()
+    monkeypatch.setattr(mod, "get_command_cooldown_sec", lambda *a: 0)
+    await mod.refund_draw_group_cooldown(1, newer)
+    await mod.refund_draw_group_cooldown(1, newer)
+    reset.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_observation_request_logs_correlate_consecutive_tasks(observed_draw, monkeypatch):
+    mod, matcher, events = observed_draw
+    monkeypatch.setattr(mod, "pallas_draw_execute", AsyncMock(side_effect=[True, False]))
+    captured = []
+    sink = mod.logger.add(captured.append, format="{message}")
+    try:
+        await _run_observed(mod, matcher)
+        await _run_observed(mod, matcher)
+    finally:
+        mod.logger.remove(sink)
+    first, second = events[0][1], events[2][1]
+    assert first != second
+    logs = "".join(captured)
+    for request_id, result in [(first, "succeeded"), (second, "failed")]:
+        assert f"Draw request [{request_id}] started" in logs
+        assert f"Draw request [{request_id}] ended result={result}" in logs
+    assert "private prompt" not in logs and "private-image" not in logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["consume", "confirm"])
+async def test_handler_cancelled_during_admission(queued_handler, stage):
+    import asyncio
+
+    mod, runtime, handle, tasks = queued_handler
+    entered = asyncio.Event()
+
+    async def pause(*args):
+        entered.set()
+        await asyncio.Event().wait()
+
+    if stage == "consume":
+        mod.consume_draw_group_cooldown.side_effect = pause
+    else:
+        mod.pallas_draw.send.side_effect = pause
+
+    command = asyncio.create_task(handle())
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    command.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await command
+    assert runtime._draw_pending == 0
+    assert mod.refund_draw_group_cooldown.await_count == (stage == "confirm")
+    mod.observe_local_draw.assert_not_awaited()
+    mod.pallas_draw_execute.assert_not_awaited()
+    next_slot = await runtime.acquire_draw_pending_slot()
+    assert next_slot is not None
+    await runtime.release_draw_pending_slot(next_slot)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exception,result", [("timeout", "timeout"), ("cancelled", "cancelled"), ("failed", "failed")])
+async def test_draw_exception_logs_safe_result_before_reply(observed_draw, monkeypatch, exception, result):
+    import asyncio
+
+    mod, matcher, events = observed_draw
+    error = {
+        "timeout": mod.DrawTotalTimeoutError(),
+        "cancelled": asyncio.CancelledError(),
+        "failed": RuntimeError("private response body"),
+    }[exception]
+    monkeypatch.setattr(mod, "pallas_draw_execute", AsyncMock(side_effect=error))
+    captured = []
+    sink = mod.logger.add(captured.append, format="{message}")
+
+    async def reply(*args):
+        assert f"Draw request [{events[0][1]}] ended result={result}" in "".join(captured)
+
+    async def finish(*args):
+        await reply()
+        raise FinishedException
+
+    matcher.send.side_effect = reply
+    matcher.finish.side_effect = finish
+    try:
+        if exception == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await _run_observed(mod, matcher)
+        elif exception == "timeout":
+            with pytest.raises(FinishedException):
+                await _run_observed(mod, matcher)
+        else:
+            await _run_observed(mod, matcher)
+    finally:
+        mod.logger.remove(sink)
+
+    logs = "".join(captured)
+    assert f"Draw request [{events[0][1]}] ended result={result}" in logs
+    assert "private response body" not in logs and "private-image" not in logs

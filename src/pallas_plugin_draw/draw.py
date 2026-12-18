@@ -1,6 +1,7 @@
 import asyncio
 import re
 import time
+from dataclasses import dataclass
 from uuid import uuid4
 
 import httpx
@@ -34,7 +35,7 @@ from .draw_usage_store import pallas_draw_usage_today
 from .image_api import CffiRequestsError, message_at_user
 from .plugin_gateway import run_plugin_gateway_draw
 from .replies import DRAW_VAGUE_REPLY
-from .runtime_state import acquire_draw_pending_slot, release_draw_pending_slot
+from .runtime_state import DrawPendingSlot, acquire_draw_pending_slot, release_draw_pending_slot
 
 PALLAS_DRAW_COOLDOWN_KEY = "pallas_draw_command"
 
@@ -176,23 +177,80 @@ async def draw_group_cooldown_ready(group_id: int) -> bool:
     return await gconf.is_cooldown(PALLAS_DRAW_COOLDOWN_KEY)
 
 
-async def consume_draw_group_cooldown(group_id: int) -> None:
-    """真正开始画画时扣减群冷却。"""
-    seconds = get_command_cooldown_sec("draw.draw", image_gen_config.draw_command_cooldown) or 0
-    if seconds <= 0:
-        return
-    gconf = GroupConfig(group_id, cooldown=seconds)
-    await gconf.refresh_cooldown(PALLAS_DRAW_COOLDOWN_KEY)
+# GroupConfig cooldown is process-local. Serialize ownership and its writes together.
+_draw_cooldown_lock = asyncio.Lock()
+_draw_cooldown_owners: dict[int, object] = {}
 
 
-async def refund_draw_group_cooldown(group_id: int) -> None:
-    """画画未成功出图时退还群冷却。"""
+async def consume_draw_group_cooldown(group_id: int) -> object | None:
+    """Return ownership only after confirming a cooldown write."""
     seconds = get_command_cooldown_sec("draw.draw", image_gen_config.draw_command_cooldown) or 0
     if seconds <= 0:
-        return
-    gconf = GroupConfig(group_id, cooldown=seconds)
-    await gconf.reset_cooldown(PALLAS_DRAW_COOLDOWN_KEY)
-    logger.info("Draw cooldown refunded for group [{}]", group_id)
+        return None
+    async with _draw_cooldown_lock:
+        # A failed or cancelled new write may be ambiguous; an older task cannot refund it.
+        _draw_cooldown_owners.pop(group_id, None)
+        await GroupConfig(group_id, cooldown=seconds).refresh_cooldown(PALLAS_DRAW_COOLDOWN_KEY)
+        owner = object()
+        _draw_cooldown_owners[group_id] = owner
+        return owner
+
+
+async def refund_draw_group_cooldown(group_id: int, owner: object) -> None:
+    """Refund only the confirmed write still owned by this request."""
+    async with _draw_cooldown_lock:
+        if _draw_cooldown_owners.get(group_id) is not owner:
+            return
+        _draw_cooldown_owners.pop(group_id)
+        # Use the original write ownership, not the hot-reloaded cooldown duration.
+        await GroupConfig(group_id, cooldown=0).reset_cooldown(PALLAS_DRAW_COOLDOWN_KEY)
+        logger.info("Draw cooldown refunded for group [{}]", group_id)
+
+
+@dataclass(slots=True)
+class DrawQueueReservation:
+    slot: DrawPendingSlot
+    group_id: int
+    cooldown_owner: object | None = None
+    started: bool = False
+    cleaned: bool = False
+
+    async def cleanup(self, *, image_sent: bool = False) -> None:
+        if self.cleaned:
+            return
+        self.cleaned = True
+        try:
+            if self.cooldown_owner is not None:
+                if image_sent:
+                    async with _draw_cooldown_lock:
+                        if _draw_cooldown_owners.get(self.group_id) is self.cooldown_owner:
+                            _draw_cooldown_owners.pop(self.group_id)
+                else:
+                    await refund_draw_group_cooldown(self.group_id, self.cooldown_owner)
+        except Exception:
+            log_rate_limited(logger, "warning", "draw.cleanup_failed", "Draw cooldown cleanup failed")
+        finally:
+            await release_draw_pending_slot(self.slot)
+
+
+_draw_background_tasks: set[asyncio.Task] = set()
+
+
+def _track_draw_task(task: asyncio.Task, reservation: DrawQueueReservation | None = None) -> None:
+    _draw_background_tasks.add(task)
+
+    def completed(done: asyncio.Task) -> None:
+        _draw_background_tasks.discard(done)
+        if not done.cancelled():
+            err = done.exception()
+            if err is not None and not isinstance(err, FinishedException):
+                log_rate_limited(logger, "warning", "draw.background_failed", "Draw background task failed")
+        if reservation is not None and not reservation.started:
+            # A Task cancelled before its first step never runs the coroutine finally.
+            cleanup = asyncio.create_task(reservation.cleanup(), name="pallas_draw:cleanup")
+            _track_draw_task(cleanup)
+
+    task.add_done_callback(completed)
 
 
 pallas_draw = on_command(
@@ -301,19 +359,22 @@ async def pallas_draw_handle(bot: Bot, event: GroupMessageEvent, args: Message =
     ):
         return
 
-    if not await acquire_draw_pending_slot():
+    slot = await acquire_draw_pending_slot()
+    if slot is None:
         await pallas_draw.finish(
             message_at_user(user_id, "牛牛正在给其他小伙伴画画，请稍后再试。"),
         )
-
-    cheer_gate = get_command_cooldown_sec("draw.draw", image_gen_config.draw_command_cooldown) or 0
-    if not await try_begin_group_owned_gate("draw", group_id, bot_id, gate_sec=cheer_gate):
         return
-    await consume_draw_group_cooldown(group_id)
 
-    await pallas_draw.send("欢呼吧！")
-    asyncio.create_task(
-        run_pallas_draw_queued(
+    reservation = DrawQueueReservation(slot, group_id)
+    transferred = False
+    try:
+        cheer_gate = get_command_cooldown_sec("draw.draw", image_gen_config.draw_command_cooldown) or 0
+        if not await try_begin_group_owned_gate("draw", group_id, bot_id, gate_sec=cheer_gate):
+            return
+        reservation.cooldown_owner = await consume_draw_group_cooldown(group_id)
+        await pallas_draw.send("欢呼吧！")
+        coro = run_pallas_draw_queued(
             pallas_draw,
             int(event.self_id),
             usage_key,
@@ -322,9 +383,18 @@ async def pallas_draw_handle(bot: Bot, event: GroupMessageEvent, args: Message =
             user_id,
             text,
             ref_urls,
-        ),
-        name=f"pallas_draw:{group_id}:{user_id}",
-    )
+            reservation=reservation,
+        )
+        try:
+            task = asyncio.create_task(coro, name=f"pallas_draw:{group_id}:{user_id}")
+        except BaseException:
+            coro.close()
+            raise
+        _track_draw_task(task, reservation)
+        transferred = True
+    finally:
+        if not transferred:
+            await reservation.cleanup()
 
 
 async def observe_local_draw(operation: str, request_id: str, **fields) -> None:
@@ -350,21 +420,25 @@ async def run_pallas_draw_queued(
     user_id: int,
     text: str,
     ref_urls: list[str],
+    *,
+    reservation: DrawQueueReservation,
 ) -> None:
+    reservation.started = True
     group_id, _ = usage_key
     image_sent = False
-    log_rate_limited(
-        logger,
-        "info",
-        "draw.request_received",
-        "Bot [{}] received a draw request from user [{}] in group [{}]: prompt [{}] chars, [{}] reference images",
-        bot_id,
-        user_id,
-        group_id,
-        len(text),
-        len(ref_urls),
-    )
+    result = "failed"
     try:
+        log_rate_limited(
+            logger,
+            "info",
+            "draw.request_received",
+            "Bot [{}] received a draw request from user [{}] in group [{}]: prompt [{}] chars, [{}] reference images",
+            bot_id,
+            user_id,
+            group_id,
+            len(text),
+            len(ref_urls),
+        )
         async with get_pallas_draw_user_lock(group_id, user_id):
             limit_n = image_gen_config.draw_per_user_limit
             decision = resolve_draw_quota(
@@ -378,6 +452,7 @@ async def run_pallas_draw_queued(
                 await matcher.send(message_at_user(user_id, decision.block_message))
                 return
             request_id = uuid4().hex
+            logger.info("Draw request [{}] started", request_id)
             identity = {
                 "bot_id": str(bot_id),
                 "group_id": group_id,
@@ -385,40 +460,52 @@ async def run_pallas_draw_queued(
                 "start_time": time.time(),
                 "timeout_sec": image_gen_config.draw_total_timeout,
             }
-            await observe_local_draw("begin_local_draw_observation", request_id, **identity)
             try:
-                image_sent = await pallas_draw_execute(
-                    matcher,
-                    bot_id,
-                    usage_key,
-                    decision.count_usage,
-                    decision.paid_credit,
-                    user_id,
-                    text,
-                    ref_urls,
-                )
-            except DrawTotalTimeoutError:
-                await observe_local_draw(
-                    "finish_local_draw_observation", request_id, **identity, succeeded=False, failure_class="timeout"
-                )
+                await observe_local_draw("begin_local_draw_observation", request_id, **identity)
+                try:
+                    image_sent = await pallas_draw_execute(
+                        matcher,
+                        bot_id,
+                        usage_key,
+                        decision.count_usage,
+                        decision.paid_credit,
+                        user_id,
+                        text,
+                        ref_urls,
+                    )
+                except DrawTotalTimeoutError:
+                    result = "timeout"
+                    await observe_local_draw(
+                        "finish_local_draw_observation",
+                        request_id,
+                        **identity,
+                        succeeded=False,
+                        failure_class="timeout",
+                    )
+                    raise
+                except Exception:
+                    await observe_local_draw(
+                        "finish_local_draw_observation",
+                        request_id,
+                        **identity,
+                        succeeded=False,
+                        failure_class="task_failed",
+                    )
+                    raise
+                else:
+                    result = "succeeded" if image_sent else "failed"
+                    await observe_local_draw(
+                        "finish_local_draw_observation",
+                        request_id,
+                        **identity,
+                        succeeded=image_sent is True,
+                        failure_class=None if image_sent is True else "task_failed",
+                    )
+            except asyncio.CancelledError:
+                result = "cancelled"
                 raise
-            except Exception:
-                await observe_local_draw(
-                    "finish_local_draw_observation",
-                    request_id,
-                    **identity,
-                    succeeded=False,
-                    failure_class="task_failed",
-                )
-                raise
-            else:
-                await observe_local_draw(
-                    "finish_local_draw_observation",
-                    request_id,
-                    **identity,
-                    succeeded=image_sent is True,
-                    failure_class=None if image_sent is True else "task_failed",
-                )
+            finally:
+                logger.info("Draw request [{}] ended result={}", request_id, result)
     except FinishedException:
         raise
     except DrawTotalTimeoutError:
@@ -427,20 +514,18 @@ async def run_pallas_draw_queued(
             await matcher.finish(message_at_user(user_id, DRAW_VAGUE_REPLY))
         except FinishedException:
             raise
-        except Exception as send_err:
-            logger.warning(f"bot [{bot_id}] draw draw timeout reply failed: {send_err}")
-    except Exception as e:
-        logger.exception(f"bot [{bot_id}] draw queued draw failed in group [{group_id}]: {e}")
+        except Exception:
+            logger.warning("Draw timeout reply failed for bot [{}] group [{}]", bot_id, group_id)
+    except Exception:
+        logger.warning("Draw queued execution failed for bot [{}] group [{}]", bot_id, group_id)
         try:
             await matcher.send(message_at_user(user_id, DRAW_VAGUE_REPLY))
         except FinishedException:
             raise
-        except Exception as send_err:
-            logger.warning(f"bot [{bot_id}] draw draw failure reply failed: {send_err}")
+        except Exception:
+            logger.warning("Draw failure reply failed for bot [{}] group [{}]", bot_id, group_id)
     finally:
-        if not image_sent:
-            await refund_draw_group_cooldown(group_id)
-        await release_draw_pending_slot()
+        await reservation.cleanup(image_sent=image_sent)
 
 
 async def pallas_draw_execute(
@@ -485,19 +570,19 @@ async def pallas_draw_execute(
     except httpx.TimeoutException:
         logger.error(f"bot [{bot_id}] draw api timeout in group [{group_id}] after {req_timeout}s")
         await matcher.finish(DRAW_VAGUE_REPLY)
-    except httpx.ConnectError as e:
-        logger.error(f"bot [{bot_id}] draw api connect error in group [{group_id}]: {e}")
+    except httpx.ConnectError:
+        logger.error("Draw api connect error for bot [{}] group [{}]", bot_id, group_id)
         await matcher.finish(DRAW_VAGUE_REPLY)
-    except CffiRequestsError as e:
-        logger.error(f"bot [{bot_id}] draw curl_cffi error in group [{group_id}]: {e}")
+    except CffiRequestsError:
+        logger.error("Draw curl_cffi error for bot [{}] group [{}]", bot_id, group_id)
         await matcher.finish(DRAW_VAGUE_REPLY)
-    except RuntimeError as e:
-        logger.error(f"bot [{bot_id}] draw transport runtime error in group [{group_id}]: {e}")
+    except RuntimeError:
+        logger.error("Draw transport runtime error for bot [{}] group [{}]", bot_id, group_id)
         await matcher.finish(DRAW_VAGUE_REPLY)
-    except httpx.HTTPError as e:
-        logger.error(f"bot [{bot_id}] draw httpx error in group [{group_id}]: {e}")
+    except httpx.HTTPError:
+        logger.error("Draw httpx error for bot [{}] group [{}]", bot_id, group_id)
         await matcher.finish(DRAW_VAGUE_REPLY)
-    except Exception as e:
-        logger.exception(f"bot [{bot_id}] draw api exception in group [{group_id}]: {e}")
+    except Exception:
+        logger.error("Draw api exception for bot [{}] group [{}]", bot_id, group_id)
         await matcher.finish(DRAW_VAGUE_REPLY)
     return False

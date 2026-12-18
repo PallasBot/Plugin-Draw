@@ -7,7 +7,6 @@ from .config import image_gen_config
 image_gen_semaphore = asyncio.Semaphore(image_gen_config.max_concurrency)
 _semaphore_limit = image_gen_config.max_concurrency
 _draw_pending = 0
-_draw_pending_lock = asyncio.Lock()
 
 
 @dataclass(slots=True)
@@ -19,27 +18,31 @@ class AiRuntimeCircuitState:
     recent_failure_reason: str = ""
 
 
-async def acquire_draw_pending_slot() -> bool:
-    """进程内画画任务占位；draw_max_pending<=0 时不限制。"""
+@dataclass(slots=True)
+class DrawPendingSlot:
+    counted: bool
+    released: bool = False
+
+
+async def acquire_draw_pending_slot() -> DrawPendingSlot | None:
+    """进程内占位凭据；无 await 的计数操作在事件循环内原子执行。"""
     global _draw_pending
     limit = image_gen_config.draw_max_pending
     if limit <= 0:
-        return True
-    async with _draw_pending_lock:
-        if _draw_pending >= limit:
-            return False
-        _draw_pending += 1
-        return True
+        return DrawPendingSlot(counted=False)
+    if _draw_pending >= limit:
+        return None
+    _draw_pending += 1
+    return DrawPendingSlot(counted=True)
 
 
-async def release_draw_pending_slot() -> None:
+async def release_draw_pending_slot(slot: DrawPendingSlot) -> None:
     global _draw_pending
-    limit = image_gen_config.draw_max_pending
-    if limit <= 0:
+    if slot.released:
         return
-    async with _draw_pending_lock:
-        if _draw_pending > 0:
-            _draw_pending -= 1
+    slot.released = True
+    if slot.counted:
+        _draw_pending -= 1
 
 
 def sync_image_gen_semaphore(max_concurrency: int) -> None:
