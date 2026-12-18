@@ -1,5 +1,7 @@
 import asyncio
 import re
+import time
+from uuid import uuid4
 
 import httpx
 from nonebot import logger, on_command
@@ -11,6 +13,7 @@ from nonebot.adapters.onebot.v11 import (
 from nonebot.exception import FinishedException
 from nonebot.params import CommandArg
 from nonebot.permission import SUPERUSER
+from pallas.api import platform
 from pallas.api.config import GroupConfig
 from pallas.api.limits import get_command_cooldown_sec
 from pallas.api.perm import group_message_permission_for_command
@@ -324,6 +327,20 @@ async def pallas_draw_handle(bot: Bot, event: GroupMessageEvent, args: Message =
     )
 
 
+async def observe_local_draw(operation: str, request_id: str, **fields) -> None:
+    """Optional Bot observation API; never make drawing dependent on the ledger."""
+    try:
+        observe = getattr(platform, operation, None)
+        if callable(observe):
+            # Bound ledger overhead independently of the gateway timeout.
+            # External cancellation still propagates; a running file write may finish later.
+            async with asyncio.timeout(1):
+                await observe(request_id, **fields)
+    except Exception:
+        # Don't propagate storage errors or log possibly sensitive exception details.
+        log_rate_limited(logger, "warning", "draw.observation_failed", "Draw task observation unavailable")
+
+
 async def run_pallas_draw_queued(
     matcher,
     bot_id: int,
@@ -360,16 +377,48 @@ async def run_pallas_draw_queued(
             if decision.block_message:
                 await matcher.send(message_at_user(user_id, decision.block_message))
                 return
-            image_sent = await pallas_draw_execute(
-                matcher,
-                bot_id,
-                usage_key,
-                decision.count_usage,
-                decision.paid_credit,
-                user_id,
-                text,
-                ref_urls,
-            )
+            request_id = uuid4().hex
+            identity = {
+                "bot_id": str(bot_id),
+                "group_id": group_id,
+                "user_id": user_id,
+                "start_time": time.time(),
+                "timeout_sec": image_gen_config.draw_total_timeout,
+            }
+            await observe_local_draw("begin_local_draw_observation", request_id, **identity)
+            try:
+                image_sent = await pallas_draw_execute(
+                    matcher,
+                    bot_id,
+                    usage_key,
+                    decision.count_usage,
+                    decision.paid_credit,
+                    user_id,
+                    text,
+                    ref_urls,
+                )
+            except DrawTotalTimeoutError:
+                await observe_local_draw(
+                    "finish_local_draw_observation", request_id, **identity, succeeded=False, failure_class="timeout"
+                )
+                raise
+            except Exception:
+                await observe_local_draw(
+                    "finish_local_draw_observation",
+                    request_id,
+                    **identity,
+                    succeeded=False,
+                    failure_class="task_failed",
+                )
+                raise
+            else:
+                await observe_local_draw(
+                    "finish_local_draw_observation",
+                    request_id,
+                    **identity,
+                    succeeded=image_sent is True,
+                    failure_class=None if image_sent is True else "task_failed",
+                )
     except FinishedException:
         raise
     except DrawTotalTimeoutError:
