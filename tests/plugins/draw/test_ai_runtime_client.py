@@ -99,8 +99,8 @@ def test_build_image_request_payload_includes_gateway_backends() -> None:
 @pytest.mark.asyncio
 async def test_generate_image_task_mode_registers_callback_task(monkeypatch: pytest.MonkeyPatch) -> None:
     add_task = AsyncMock()
-    monkeypatch.setattr("src.foundation.config.TaskManager.add_task", add_task)
-    monkeypatch.setattr("src.foundation.config.TaskManager.remove_task", AsyncMock())
+    monkeypatch.setattr("pallas.api.config.TaskManager.add_task", add_task)
+    monkeypatch.setattr("pallas.api.config.TaskManager.remove_task", AsyncMock())
 
     response = MagicMock()
     response.raise_for_status = MagicMock()
@@ -137,8 +137,8 @@ async def test_generate_image_task_mode_registers_callback_task(monkeypatch: pyt
 async def test_generate_image_task_mode_submit_failed_removes_task(monkeypatch: pytest.MonkeyPatch) -> None:
     add_task = AsyncMock()
     remove_task = AsyncMock()
-    monkeypatch.setattr("src.foundation.config.TaskManager.add_task", add_task)
-    monkeypatch.setattr("src.foundation.config.TaskManager.remove_task", remove_task)
+    monkeypatch.setattr("pallas.api.config.TaskManager.add_task", add_task)
+    monkeypatch.setattr("pallas.api.config.TaskManager.remove_task", remove_task)
 
     response = MagicMock()
     response.raise_for_status = MagicMock()
