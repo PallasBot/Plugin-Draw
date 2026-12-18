@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import sys
+from types import ModuleType
+
+import pytest
 
 from pallas_plugin_draw.draw_stats_store import (
     classify_draw_gateway,
@@ -164,7 +168,18 @@ def test_merge_draw_snapshots_dedupes_identical_rows() -> None:
     assert abs(merged["cost_total"] - 0.98) < 1e-9
 
 
-def test_worker_skips_shared_file_hydrate(tmp_path, monkeypatch) -> None:
+@pytest.fixture
+def legacy_worker_hydrate(monkeypatch):
+    """Unit test the optional pre-unified Bot worker contract, without requiring its removed modules."""
+    name = "pallas.product.llm.shard_metric_hydrate"
+    helper = ModuleType(name)
+    helper.allow_shared_stats_file_hydrate = lambda: False
+    helper.load_worker_day_metric = lambda **_: None
+    monkeypatch.setitem(sys.modules, name, helper)
+    return helper
+
+
+def test_worker_skips_shared_file_hydrate(tmp_path, monkeypatch, legacy_worker_hydrate) -> None:
     reset_draw_stats_for_tests()
     path = tmp_path / "draw_stats_daily.json"
     path.write_text(
@@ -192,10 +207,6 @@ def test_worker_skips_shared_file_hydrate(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("pallas.core.platform.shard.context.sharding_active", lambda: True)
     monkeypatch.setattr("pallas.core.platform.shard.context.is_worker", lambda: True)
     monkeypatch.setattr("pallas.core.platform.shard.context.shard_id", lambda: 1)
-    monkeypatch.setattr(
-        "pallas.core.platform.shard.console_stats.read_worker_stats_file",
-        lambda shard_id: {},
-    )
     import pallas_plugin_draw.draw_stats_store as ds
 
     with ds._lock:
@@ -214,7 +225,7 @@ def test_worker_skips_shared_file_hydrate(tmp_path, monkeypatch) -> None:
     assert snap["fail_count"] == 0
 
 
-def test_worker_scrubs_memory_matching_shared_file(tmp_path, monkeypatch) -> None:
+def test_worker_scrubs_memory_matching_shared_file(tmp_path, monkeypatch, legacy_worker_hydrate) -> None:
     reset_draw_stats_for_tests()
     path = tmp_path / "draw_stats_daily.json"
     payload = {
@@ -329,21 +340,26 @@ def test_stale_file_salvaged_and_worker_rehydrates(tmp_path, monkeypatch) -> Non
     monkeypatch.setattr("pallas.core.platform.shard.context.is_worker", lambda: True)
     monkeypatch.setattr("pallas.core.platform.shard.context.is_hub", lambda: False)
     monkeypatch.setattr("pallas.core.platform.shard.context.shard_id", lambda: 2)
-    monkeypatch.setattr(
-        "pallas.core.platform.shard.console_stats.read_worker_stats_file",
-        lambda shard_id: {
-            "llm_draw": {
-                "day_key": "2026-07-27",
-                "ok_count": 4,
-                "fail_count": 0,
-                "image_count": 4,
-                "cost_total": 0.4,
-                "by_gateway": {"provider": {"ok_count": 4, "fail_count": 0, "image_count": 4, "cost_total": 0.4}},
-                "by_provider": {"p1": {"ok_count": 4, "fail_count": 0, "image_count": 4, "cost_total": 0.4}},
-                "by_model": {"m1": {"ok_count": 4, "fail_count": 0, "image_count": 4, "cost_total": 0.4}},
-            }
-        },
-    )
+    # Exercise the actual optional helper boundary imported by draw_stats_store.
+    helper = ModuleType("pallas.product.llm.shard_metric_hydrate")
+    helper.allow_shared_stats_file_hydrate = lambda: False
+
+    def load_worker_day_metric(*, metric_key, day_key):
+        assert metric_key == "llm_draw"
+        assert day_key == "2026-07-27"
+        return {
+            "day_key": day_key,
+            "ok_count": 4,
+            "fail_count": 0,
+            "image_count": 4,
+            "cost_total": 0.4,
+            "by_gateway": {"provider": {"ok_count": 4, "fail_count": 0, "image_count": 4, "cost_total": 0.4}},
+            "by_provider": {"p1": {"ok_count": 4, "fail_count": 0, "image_count": 4, "cost_total": 0.4}},
+            "by_model": {"m1": {"ok_count": 4, "fail_count": 0, "image_count": 4, "cost_total": 0.4}},
+        }
+
+    helper.load_worker_day_metric = load_worker_day_metric
+    monkeypatch.setitem(sys.modules, helper.__name__, helper)
     with ds._lock:
         ds._day_key = "2026-07-27"
         ds._hydrated = False
@@ -359,3 +375,28 @@ def test_stale_file_salvaged_and_worker_rehydrates(tmp_path, monkeypatch) -> Non
     assert restored["ok_count"] == 4
     assert restored["image_count"] == 4
     assert restored["by_model"]["m1"]["ok_count"] == 4
+
+
+def test_unified_bot_rehydrates_persisted_draw_stats_without_worker_helpers(tmp_path, monkeypatch) -> None:
+    """Current Bot no longer uses worker stats; normal restart still restores today's totals."""
+    import pallas_plugin_draw.draw_stats_store as ds
+    from pallas.core.platform.shard import context
+
+    assert context.sharding_active() is False
+    assert context.is_worker() is False
+    monkeypatch.setattr(ds, "today_key", lambda: "2026-07-27")
+    path = tmp_path / "draw_stats_daily.json"
+    monkeypatch.setattr(ds, "stats_file_path", lambda: path)
+    reset_draw_stats_for_tests()
+    try:
+        record_draw_stats(ok=True, gateway="provider", provider="p1", model="m1", images=2)
+        assert path.exists()
+        reset_draw_stats_for_tests()
+        with ds._lock:
+            ds._hydrated = False
+        restored = draw_stats_snapshot(include_persisted=True)
+        assert restored["ok_count"] == 1
+        assert restored["image_count"] == 2
+        assert restored["by_model"]["m1"]["image_count"] == 2
+    finally:
+        reset_draw_stats_for_tests()
