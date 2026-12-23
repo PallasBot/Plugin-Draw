@@ -58,7 +58,7 @@ __plugin_meta__ = PluginMetadata(
             ),
         ],
         "plugin_storage": plugin_storage_list(
-            plugin_storage_row("daily_usage", scope="deploy", label="群内日用量"),
+            plugin_storage_row("daily_usage", scope="deploy", label="每日用量"),
         ),
         "menu_data": [
             {

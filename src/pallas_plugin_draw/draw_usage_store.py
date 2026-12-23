@@ -222,10 +222,12 @@ def pallas_draw_usage_today(usage_key: tuple[int, int]) -> int:
     ensure_draw_usage_loaded()
     with _lock:
         today = date.today()
-        prev = _pallas_draw_usage.get(usage_key)
-        if prev is None or prev[0] != today:
-            return 0
-        return prev[1]
+        user_id = usage_key[1]
+        return sum(
+            count
+            for (_, stored_user), (day, count) in _pallas_draw_usage.items()
+            if stored_user == user_id and day == today
+        )
 
 
 def bump_pallas_draw_usage(usage_key: tuple[int, int], count_usage: bool) -> None:

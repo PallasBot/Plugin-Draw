@@ -4,6 +4,7 @@ import re
 import time
 from dataclasses import dataclass
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import httpx
 from nonebot import logger, on_command
@@ -131,22 +132,15 @@ def build_draw_gen_prompt(text: str, ref_urls: list[str]) -> str:
     return default_prompt
 
 
-_MAX_PALLAS_DRAW_USER_LOCKS = 8192
-pallas_draw_user_locks: dict[tuple[int, int], asyncio.Lock] = {}
+pallas_draw_user_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
 
-def get_pallas_draw_user_lock(group_id: int, user_id: int) -> asyncio.Lock:
-    key = (group_id, user_id)
-    if len(pallas_draw_user_locks) > _MAX_PALLAS_DRAW_USER_LOCKS:
-        for k in list(pallas_draw_user_locks.keys()):
-            if len(pallas_draw_user_locks) <= _MAX_PALLAS_DRAW_USER_LOCKS:
-                break
-            lock = pallas_draw_user_locks.get(k)
-            if lock is not None and not lock.locked():
-                del pallas_draw_user_locks[k]
-    if key not in pallas_draw_user_locks:
-        pallas_draw_user_locks[key] = asyncio.Lock()
-    return pallas_draw_user_locks[key]
+def get_pallas_draw_user_lock(user_id: int) -> asyncio.Lock:
+    lock = pallas_draw_user_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        pallas_draw_user_locks[user_id] = lock
+    return lock
 
 
 def draw_group_allowed(group_id: int) -> bool:
@@ -446,7 +440,7 @@ async def run_pallas_draw_queued(
             len(text),
             len(ref_urls),
         )
-        async with get_pallas_draw_user_lock(group_id, user_id):
+        async with get_pallas_draw_user_lock(user_id):
             limit_n = image_gen_config.draw_per_user_limit
             decision = resolve_draw_quota(
                 count_usage=count_usage or paid_credit,

@@ -307,6 +307,8 @@ async def test_draw_handle_same_body_different_time_cheers_twice(monkeypatch):
 
 @pytest.fixture
 def observed_draw(monkeypatch):
+    from weakref import WeakValueDictionary
+
     from pallas.api import platform
     from pallas_plugin_draw import draw as mod
 
@@ -332,7 +334,7 @@ def observed_draw(monkeypatch):
     monkeypatch.setattr(mod, "pallas_draw_usage_today", lambda _: 0)
     monkeypatch.setattr(mod, "refund_draw_group_cooldown", AsyncMock())
     monkeypatch.setattr(mod, "release_draw_pending_slot", AsyncMock())
-    monkeypatch.setattr(mod, "pallas_draw_user_locks", {})
+    monkeypatch.setattr(mod, "pallas_draw_user_locks", WeakValueDictionary())
     matcher = SimpleNamespace(send=AsyncMock(), finish=AsyncMock(side_effect=FinishedException))
     return mod, matcher, events
 
@@ -869,3 +871,64 @@ async def test_draw_exception_logs_safe_result_before_reply(observed_draw, monke
     logs = "".join(captured)
     assert f"Draw request [{events[0][1]}] ended result={result}" in logs
     assert "private response body" not in logs and "private-image" not in logs
+
+
+@pytest.mark.asyncio
+async def test_concurrent_draws_across_groups_share_daily_quota(observed_draw, monkeypatch):
+    import asyncio
+
+    from pallas_plugin_draw import draw_usage_store
+
+    mod, matcher, _ = observed_draw
+    started = asyncio.Event()
+    release = asyncio.Event()
+    monkeypatch.setattr(draw_usage_store, "_pallas_draw_usage", {})
+    monkeypatch.setattr(draw_usage_store, "_loaded", True)
+    monkeypatch.setattr(draw_usage_store, "_start_flush_timer", lambda: None)
+    monkeypatch.setattr(draw_usage_store, "_usage_dirty", False)
+    monkeypatch.setattr(mod, "pallas_draw_usage_today", draw_usage_store.pallas_draw_usage_today)
+    monkeypatch.setattr(
+        mod,
+        "resolve_draw_quota",
+        lambda **kw: SimpleNamespace(
+            block_message="quota" if kw["usage_today"] >= 2 else None,
+            count_usage=True,
+            paid_credit=False,
+        ),
+    )
+    draw_usage_store.bump_pallas_draw_usage((1, 789), True)
+    calls = []
+
+    async def execute(_matcher, _bot, usage_key, *_args):
+        calls.append(usage_key)
+        started.set()
+        await release.wait()
+        draw_usage_store.bump_pallas_draw_usage(usage_key, True)
+        return True
+
+    monkeypatch.setattr(mod, "pallas_draw_execute", execute)
+
+    def queue(group):
+        return mod.run_pallas_draw_queued(
+            matcher,
+            123,
+            (group, 789),
+            True,
+            False,
+            789,
+            "test",
+            [],
+            reservation=mod.DrawQueueReservation(mod.DrawPendingSlot(False), group),
+        )
+
+    first = asyncio.create_task(queue(1))
+    await started.wait()
+    second = asyncio.create_task(queue(2))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(first, second)
+
+    assert calls == [(1, 789)]
+    assert draw_usage_store.pallas_draw_usage_today((2, 789)) == 2
+    matcher.send.assert_awaited_once()
+    assert "quota" in str(matcher.send.await_args)

@@ -75,3 +75,26 @@ def test_flush_pending_usage_persists_once(monkeypatch):
 
     assert calls == ["persist"]
     assert mod._usage_dirty is False
+
+
+def test_daily_usage_is_shared_across_groups_and_survives_reload(monkeypatch):
+    today = date.today()
+    payload = {
+        "entries": {
+            "10:42": {"day": today.isoformat(), "count": 1},
+            "20:42": {"day": today.isoformat(), "count": 1},
+            "10:99": {"day": today.isoformat(), "count": 3},
+        }
+    }
+    monkeypatch.setattr(mod, "_pallas_draw_usage", mod._usage_map_from_payload(payload))
+    monkeypatch.setattr(mod, "_loaded", True)
+    monkeypatch.setattr(mod, "_flush_timer", None)
+    monkeypatch.setattr(mod, "_usage_dirty", False)
+    monkeypatch.setattr(mod.threading, "Timer", _FakeTimer)
+
+    assert mod.pallas_draw_usage_today((30, 42)) == 2
+    assert mod.pallas_draw_usage_today((20, 99)) == 3
+    mod.bump_pallas_draw_usage((30, 42), True)
+    saved = {"entries": mod._entries_from_usage_map()}
+    monkeypatch.setattr(mod, "_pallas_draw_usage", mod._usage_map_from_payload(saved))
+    assert mod.pallas_draw_usage_today((10, 42)) == 3
