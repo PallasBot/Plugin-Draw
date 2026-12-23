@@ -20,10 +20,48 @@ def safe_label(value: object, backend: ImageApiBackend) -> str | None:
     return value if len(value) <= 128 else None
 
 
+# Closed vocabulary: never persist arbitrary exception or upstream response text.
+DRAW_FAILURES = frozenset({
+    "auth_failed",
+    "connect_error",
+    "provider_unavailable",
+    "unsupported_operation",
+    "invalid_upstream_response",
+    "rate_limited",
+    "internal_error",
+    "download_failed",
+    "delivery_failed",
+    "upstream_timeout",
+    "upstream_rejected",
+    "content_rejected",
+    "task_failed",
+})
+
+
+def record_draw_failure(reason: str) -> None:
+    route = draw_route_observation.get()
+    if route is not None and reason in DRAW_FAILURES:
+        route["failure_class"] = reason
+
+
+def record_draw_http_status(status: int) -> None:
+    route = draw_route_observation.get()
+    if route is not None and type(status) is int and 100 <= status <= 599:
+        route["last_http_status"] = str(status)
+
+
+def current_draw_failure(default: str = "task_failed") -> str:
+    route = draw_route_observation.get()
+    reason = route.get("failure_class") if route is not None else None
+    return reason if isinstance(reason, str) and reason in DRAW_FAILURES else default
+
+
 def record_draw_attempt(backend: ImageApiBackend, model: str) -> None:
     route = draw_route_observation.get()
     if route is None:
         return
+    route.pop("failure_class", None)
+    route.pop("last_http_status", None)
     current = {
         key: value
         for key, raw in (
@@ -64,6 +102,7 @@ def record_draw_delivered() -> None:
     route = draw_route_observation.get()
     if route is None:
         return
+    route.pop("failure_class", None)
     for key in ("gateway", "provider", "model"):
         value = route.get(f"processed_{key}")
         if isinstance(value, str):

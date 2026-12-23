@@ -24,6 +24,7 @@ from pallas.core.foundation.logging import log_rate_limited
 
 from .afdian_bridge import apply_usage_after_success
 from .config import ImageApiBackend
+from .draw_route_observation import record_draw_failure, record_draw_http_status
 from .draw_stats_store import (
     record_draw_stats,
     record_draw_stats_for_backend,
@@ -32,6 +33,7 @@ from .draw_stats_store import (
 from .draw_usage_store import bump_pallas_draw_usage
 from .image_api import (
     CffiRequestsError,
+    cffi_error_is_timeout,
     image_api_body_issue_label,
     is_eof_failure,
     optional_message_at_user,
@@ -84,33 +86,30 @@ def log_image_backend_unusable(
     has_more: bool,
 ) -> None:
     issue = image_api_body_issue_label(body_text) or "image_send_failed"
-    snippet = body_text[:200]
     if has_more:
         log_rate_limited(
             logger,
             "info",
             "draw.backend_unusable_retry",
             "Bot [{}] got an unusable [{}] response from backend [{}] in group [{}] "
-            "(issue [{}], body prefix [{}]), trying the next route",
+            "(issue [{}]), trying the next route",
             bot_id,
             op,
             backend_label,
             group_id,
             issue,
-            snippet,
         )
     else:
         log_rate_limited(
             logger,
             "warning",
             "draw.backend_unusable",
-            "Bot [{}] got an unusable [{}] response from backend [{}] in group [{}] (issue [{}], body prefix [{}])",
+            "Bot [{}] got an unusable [{}] response from backend [{}] in group [{}] (issue [{}])",
             bot_id,
             op,
             backend_label,
             group_id,
             issue,
-            snippet,
         )
 
 
@@ -118,11 +117,48 @@ def http_status_edits_unsupported(status: int) -> bool:
     return status in (404, 405, 501)
 
 
-def format_transport_error(exc: BaseException) -> str:
-    text = str(exc).strip()
-    if text:
-        return f"{type(exc).__name__}: {text}"
-    return f"{type(exc).__name__}: {exc!r}"
+def classify_transport_failure(exc: BaseException) -> str:
+    if isinstance(exc, httpx.TimeoutException) or cffi_error_is_timeout(exc):
+        return "upstream_timeout"
+    if isinstance(exc, (httpx.ConnectError, CffiRequestsError, OSError)):
+        return "connect_error"
+    if isinstance(exc, httpx.HTTPError):
+        return "invalid_upstream_response"
+    return "internal_error"
+
+
+def classify_http_failure(status: int, body: str) -> str:
+    # Some gateways wrap HTTP-like failures in a 200 response. Match exact
+    # known codes only; never expose raw upstream fields.
+    _, code, error_type = extract_upstream_error_fields(body)
+    fields = {code, error_type}
+    if fields & {"invalid_api_key", "authentication_error", "unauthorized"}:
+        return "auth_failed"
+    if fields & {
+        "rate_limit_exceeded",
+        "rate_limited",
+        "rate_limit_error",
+        "insufficient_quota",
+        "insufficient_user_quota",
+    }:
+        return "rate_limited"
+    if fields & {"model_not_found", "model_unavailable", "provider_unavailable"}:
+        return "provider_unavailable"
+    if is_explicit_safety_rejection(body):
+        return "content_rejected"
+    if status in (401, 403):
+        return "auth_failed"
+    if status == 429:
+        return "rate_limited"
+    if status in (408, 504):
+        return "upstream_timeout"
+    if status in (404, 405, 501):
+        return "unsupported_operation"
+    if status >= 500:
+        return "provider_unavailable"
+    if status >= 400:
+        return "upstream_rejected"
+    return "invalid_upstream_response"
 
 
 def eof_retry_timeout_cap(
@@ -306,7 +342,8 @@ async def run_backend_param_attempts(
 
             if request_error is not None:
                 e = request_error
-                err_text = format_transport_error(e)
+                err_text = classify_transport_failure(e)
+                record_draw_failure(err_text)
                 # 传输层失败（超时/断连等）优先切备线，避免主网关参数重试耗尽总超时。
                 if has_more_backend:
                     log_rate_limited(
@@ -358,6 +395,7 @@ async def run_backend_param_attempts(
                 break
             last_body_holder[:] = [body_text]
             last_status_holder[:] = [status]
+            record_draw_http_status(status)
             log_rate_limited(
                 logger,
                 "info",
@@ -436,6 +474,7 @@ async def run_backend_param_attempts(
                 if has_more_opts:
                     continue
                 break
+            record_draw_failure(classify_http_failure(status, body_text))
             if http_status_should_skip_backend(status) or upstream_error_should_skip_backend(body_text):
                 skip_backend = True
                 if op == "edits" and http_status_edits_unsupported(status) and edits_abort_holder is not None:
@@ -458,13 +497,12 @@ async def run_backend_param_attempts(
                         logger,
                         "warning",
                         "draw.attempt_failed",
-                        "Bot [{}] failed to [{}] in group [{}] via backend [{}] with status [{}], body prefix [{}]",
+                        "Bot [{}] failed to [{}] in group [{}] via backend [{}] with status [{}]",
                         bot_id,
                         op,
                         group_id,
                         backend.label,
                         status,
-                        body_text[:500],
                     )
                 break
             if status == 400 and is_explicit_safety_rejection(body_text):
@@ -522,13 +560,12 @@ async def run_backend_param_attempts(
                     logger,
                     "warning",
                     "draw.attempt_failed",
-                    "Bot [{}] failed to [{}] in group [{}] via backend [{}] with status [{}], body prefix [{}]",
+                    "Bot [{}] failed to [{}] in group [{}] via backend [{}] with status [{}]",
                     bot_id,
                     op,
                     group_id,
                     backend.label,
                     status,
-                    body_text[:500],
                 )
             break
         if skip_backend:

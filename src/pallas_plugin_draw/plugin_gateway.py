@@ -18,7 +18,7 @@ from .draw_attempts import (
     http_status_edits_unsupported,
     run_backend_param_attempts,
 )
-from .draw_route_observation import record_draw_attempt
+from .draw_route_observation import current_draw_failure, record_draw_attempt, record_draw_failure
 from .image_api import (
     download_reference_images,
     generations_payload,
@@ -215,8 +215,9 @@ async def run_plugin_gateway_draw(
     ):
         return True
 
-    logger.error(
-        f"bot [{bot_id}] draw generations exhausted backends in group [{group_id}]",
+    record_draw_failure(current_draw_failure("provider_unavailable"))
+    logger.warning(
+        "Bot [{}] exhausted draw backends in group [{}], reason [{}]", bot_id, group_id, current_draw_failure()
     )
     await finish_draw_failure(matcher, user_id, last_body[0])
     return False

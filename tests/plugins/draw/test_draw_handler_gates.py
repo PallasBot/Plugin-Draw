@@ -410,7 +410,7 @@ async def test_draw_observation_preserves_exception_and_cleanup(observed_draw, m
         await _run_observed(mod, matcher)
     assert [event[0] for event in events] == ["begin", "finish"]
     assert events[-1][2]["succeeded"] is False
-    assert events[-1][2]["failure_class"] == (failure if failure in {"timeout", "cancelled"} else "task_failed")
+    assert events[-1][2]["failure_class"] == ({"exception": "internal_error", "finished": "task_failed"}.get(failure, failure))
     assert "private" not in str(events[-1])
     assert matcher.finish.await_count == (1 if failure == "timeout" else 0)
     assert matcher.send.await_count == (1 if failure == "exception" else 0)
@@ -932,3 +932,21 @@ async def test_concurrent_draws_across_groups_share_daily_quota(observed_draw, m
     assert draw_usage_store.pallas_draw_usage_today((2, 789)) == 2
     matcher.send.assert_awaited_once()
     assert "quota" in str(matcher.send.await_args)
+
+
+@pytest.mark.asyncio
+async def test_draw_observation_preserves_gateway_terminal_reason(observed_draw, monkeypatch):
+    from pallas_plugin_draw.draw_route_observation import record_draw_failure
+
+    mod, matcher, events = observed_draw
+
+    async def gateway(*args):
+        record_draw_failure("rate_limited")
+        await matcher.finish("failure")
+
+    monkeypatch.setattr(mod, "pallas_draw_execute", gateway)
+    with pytest.raises(FinishedException):
+        await _run_observed(mod, matcher)
+    assert events[-1][2]["failure_class"] == "rate_limited"
+    assert events[-1][2]["succeeded"] is False
+    assert mod.current_draw_failure() == "task_failed"  # no leak to next request

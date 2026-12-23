@@ -32,8 +32,9 @@ from pallas.core.foundation.logging import log_rate_limited
 
 from .afdian_bridge import resolve_draw_quota
 from .config import active_image_gen_settings, image_gen_config
+from .draw_archive import archive_identity
 from .draw_attempts import DrawDeadline, DrawTotalTimeoutError
-from .draw_route_observation import draw_route_observation
+from .draw_route_observation import current_draw_failure, draw_route_observation, record_draw_failure
 from .draw_usage_store import pallas_draw_usage_today
 from .image_api import CffiRequestsError, message_at_user
 from .plugin_gateway import run_plugin_gateway_draw
@@ -463,6 +464,7 @@ async def run_pallas_draw_queued(
             }
             routing: dict[str, str | bool] = {}
             route_token = draw_route_observation.set(routing)
+            archive_token = archive_identity.set((int(bot_id), request_id, identity["start_time"]))
             try:
                 await observe_local_draw("begin_local_draw_observation", request_id, user_request=text, **identity)
                 try:
@@ -487,14 +489,18 @@ async def run_pallas_draw_queued(
                         failure_class="timeout",
                     )
                     raise
-                except Exception:
+                except Exception as exc:
+                    reason = current_draw_failure(
+                        "task_failed" if isinstance(exc, FinishedException) else "internal_error"
+                    )
+                    record_draw_failure(reason)
                     await observe_local_draw(
                         "finish_local_draw_observation",
                         request_id,
                         **identity,
                         routing=dict(routing),
                         succeeded=False,
-                        failure_class="task_failed",
+                        failure_class=reason,
                     )
                     raise
                 else:
@@ -505,7 +511,7 @@ async def run_pallas_draw_queued(
                         **identity,
                         routing=dict(routing),
                         succeeded=image_sent is True,
-                        failure_class=None if image_sent is True else "task_failed",
+                        failure_class=None if image_sent is True else current_draw_failure(),
                     )
             except asyncio.CancelledError:
                 if not image_sent:
@@ -520,8 +526,10 @@ async def run_pallas_draw_queued(
                     )
                 raise
             finally:
+                reason = current_draw_failure() if result == "failed" else "-"
+                archive_identity.reset(archive_token)
                 draw_route_observation.reset(route_token)
-                logger.info("Draw request [{}] ended result={}", request_id, result)
+                logger.info("Draw request [{}] ended result={}, reason [{}]", request_id, result, reason)
     except FinishedException:
         raise
     except DrawTotalTimeoutError:
@@ -584,21 +592,27 @@ async def pallas_draw_execute(
     except DrawTotalTimeoutError:
         raise
     except httpx.TimeoutException:
-        logger.error(f"bot [{bot_id}] draw api timeout in group [{group_id}] after {req_timeout}s")
+        record_draw_failure(current_draw_failure("upstream_timeout"))
+        logger.warning(f"bot [{bot_id}] draw api timeout in group [{group_id}] after {req_timeout}s")
         await matcher.finish(DRAW_VAGUE_REPLY)
     except httpx.ConnectError:
-        logger.error("Draw api connect error for bot [{}] group [{}]", bot_id, group_id)
+        record_draw_failure(current_draw_failure("connect_error"))
+        logger.warning("Draw api connect error for bot [{}] group [{}]", bot_id, group_id)
         await matcher.finish(DRAW_VAGUE_REPLY)
     except CffiRequestsError:
-        logger.error("Draw curl_cffi error for bot [{}] group [{}]", bot_id, group_id)
+        record_draw_failure(current_draw_failure("connect_error"))
+        logger.warning("Draw curl_cffi error for bot [{}] group [{}]", bot_id, group_id)
         await matcher.finish(DRAW_VAGUE_REPLY)
     except RuntimeError:
-        logger.error("Draw transport runtime error for bot [{}] group [{}]", bot_id, group_id)
+        record_draw_failure(current_draw_failure("internal_error"))
+        logger.warning("Draw transport runtime error for bot [{}] group [{}]", bot_id, group_id)
         await matcher.finish(DRAW_VAGUE_REPLY)
     except httpx.HTTPError:
-        logger.error("Draw httpx error for bot [{}] group [{}]", bot_id, group_id)
+        record_draw_failure(current_draw_failure("invalid_upstream_response"))
+        logger.warning("Draw httpx error for bot [{}] group [{}]", bot_id, group_id)
         await matcher.finish(DRAW_VAGUE_REPLY)
     except Exception:
-        logger.error("Draw api exception for bot [{}] group [{}]", bot_id, group_id)
+        record_draw_failure(current_draw_failure("internal_error"))
+        logger.warning("Draw api exception for bot [{}] group [{}]", bot_id, group_id)
         await matcher.finish(DRAW_VAGUE_REPLY)
     return False

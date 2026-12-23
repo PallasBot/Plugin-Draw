@@ -25,19 +25,36 @@ from pallas.api.messages import user_failure_reply
 from pallas.core.foundation.logging import log_rate_limited
 
 from .config import ImageApiBackend, image_gen_config
-from .draw_route_observation import record_draw_delivered, record_draw_processed
+from .draw_route_observation import (
+    record_draw_delivered,
+    record_draw_failure,
+    record_draw_processed,
+)
 from .image_request_options import ImageGenRequestOptions
 from .replies import DRAW_VAGUE_REPLY
 
 
-def schedule_persist_generated_draw(data: bytes, group_id: int, user_id: int) -> None:
+def schedule_persist_generated_draw(
+    data: bytes,
+    group_id: int,
+    user_id: int,
+    *,
+    bot_id: int = 0,
+    request_id: str | None = None,
+    submitted_at: float | None = None,
+) -> None:
     """后台归档，避免阻塞发图。"""
+
+    from .draw_archive import archive_identity, persist_generated_draw
+
+    if not request_id and (identity := archive_identity.get()) is not None:
+        bot_id, request_id, submitted_at = identity
 
     async def job() -> None:
         try:
-            from .draw_archive import persist_generated_draw
-
-            await persist_generated_draw(data, group_id, user_id)
+            await persist_generated_draw(
+                data, group_id, user_id, bot_id=bot_id, request_id=request_id, submitted_at=submitted_at
+            )
         except Exception as e:
             logger.warning("出图归档持久化失败，群 [{}]：{}", group_id, e)
 
@@ -342,8 +359,8 @@ async def post_generations_with_transport(
                 logger,
                 "warning",
                 "draw.generations_cffi_fallback",
-                "Image generations via cffi transport failed, falling back to httpx: {}",
-                e,
+                "Image generations via cffi transport failed, falling back to httpx [{}]",
+                type(e).__name__,
             )
     try:
         return await httpx_post_generations(client, url, headers, payload, req_timeout_cap=tcap)
@@ -352,8 +369,8 @@ async def post_generations_with_transport(
             logger,
             "warning",
             "draw.generations_connect_fallback",
-            "Image generations failed to connect via httpx, falling back to curl: {}",
-            e,
+            "Image generations failed to connect via httpx, falling back to curl [{}]",
+            type(e).__name__,
         )
         return await curl_post_generations(url, headers, payload, req_timeout_cap=req_timeout_cap)
 
@@ -549,8 +566,8 @@ async def post_edits_with_transport(
                 logger,
                 "warning",
                 "draw.edits_cffi_fallback",
-                "Image edits via cffi transport failed, falling back to httpx: {}",
-                e,
+                "Image edits via cffi transport failed, falling back to httpx [{}]",
+                type(e).__name__,
             )
     try:
         return await httpx_post_edits(client, image_blobs, prompt, backend, options=options, req_timeout_cap=tcap)
@@ -559,8 +576,8 @@ async def post_edits_with_transport(
             logger,
             "warning",
             "draw.edits_connect_fallback",
-            "Image edits failed to connect via httpx, falling back to curl: {}",
-            e,
+            "Image edits failed to connect via httpx, falling back to curl [{}]",
+            type(e).__name__,
         )
         return await curl_post_edits(image_blobs, prompt, backend, options=options, req_timeout_cap=tcap)
 
@@ -743,23 +760,24 @@ async def reply_from_image_api_json(
     try:
         data = json.loads(body_text)
     except Exception:
-        log_rate_limited(
-            logger,
-            "error",
-            "draw.invalid_json",
-            "Image API returned invalid JSON, body prefix [{}]",
-            body_text[:500],
-        )
+        record_draw_failure("invalid_upstream_response")
+        log_rate_limited(logger, "warning", "draw.invalid_json", "Image API returned invalid JSON")
         if finish_on_error:
             await matcher.finish(optional_message_at_user(at_user_id, DRAW_VAGUE_REPLY))
         return False
 
     if not isinstance(data, dict):
+        record_draw_failure("invalid_upstream_response")
         if finish_on_error:
             await matcher.finish(optional_message_at_user(at_user_id, DRAW_VAGUE_REPLY))
         return False
 
     if data.get("error") is not None:
+        # Reuse the HTTP error classifier only for the explicit error body;
+        # successful image payloads need not be parsed or decoded twice.
+        from .draw_attempts import classify_http_failure
+
+        record_draw_failure(classify_http_failure(200, body_text))
         if finish_on_error:
             await matcher.finish(
                 optional_message_at_user(
@@ -773,17 +791,21 @@ async def reply_from_image_api_json(
 
     async def send_validated_image(image_bytes: bytes) -> bool:
         if not is_valid_generated_image(image_bytes):
+            record_draw_failure("invalid_upstream_response")
             log_rate_limited(
                 logger,
                 "warning",
                 "draw.image_rejected",
-                "Generated image was rejected because it is not a valid image: length [{}] bytes, header [{}]",
+                "Generated image was rejected because it is not a valid image: length [{}] bytes",
                 len(image_bytes),
-                image_bytes[:16],
             )
             return False
         record_draw_processed(data.get("model"), route_backend)
-        await matcher.send(optional_message_at_user(at_user_id, MessageSegment.image(image_bytes)))
+        try:
+            await matcher.send(optional_message_at_user(at_user_id, MessageSegment.image(image_bytes)))
+        except Exception:
+            record_draw_failure("delivery_failed")
+            raise
         if persist_draw:
             schedule_persist_generated_draw(image_bytes, persist_draw[0], persist_draw[1])
         record_draw_delivered()
@@ -805,27 +827,19 @@ async def reply_from_image_api_json(
             return False
         try:
             img_resp = await client.get(remote_url)
-            if img_resp.status_code == 200 and await send_validated_image(img_resp.content):
-                return True
         except httpx.HTTPError:
-            pass
-        log_rate_limited(
-            logger,
-            "error",
-            "draw.download_failed",
-            "Failed to download the generated image from URL [{}]",
-            remote_url,
-        )
+            img_resp = None
+        if img_resp is not None and img_resp.status_code == 200:
+            if await send_validated_image(img_resp.content):
+                return True
+        else:
+            record_draw_failure("download_failed")
+        log_rate_limited(logger, "warning", "draw.download_failed", "Failed to download the generated image")
         if finish_on_error:
             await matcher.finish(optional_message_at_user(at_user_id, DRAW_VAGUE_REPLY))
         return False
-    log_rate_limited(
-        logger,
-        "warning",
-        "draw.no_image",
-        "Image API response is missing an image URL or base64 payload, data prefix [{}]",
-        str(data)[:800],
-    )
+    record_draw_failure("invalid_upstream_response")
+    log_rate_limited(logger, "warning", "draw.no_image", "Image API response is missing an image URL or base64 payload")
     if finish_on_error:
         await matcher.finish(optional_message_at_user(at_user_id, DRAW_VAGUE_REPLY))
     return False
@@ -843,9 +857,8 @@ async def reply_generated_image_bytes(
             logger,
             "warning",
             "draw.image_rejected",
-            "Generated image was rejected because it is not a valid image: length [{}] bytes, header [{}]",
+            "Generated image was rejected because it is not a valid image: length [{}] bytes",
             len(image_bytes),
-            image_bytes[:16],
         )
         return False
     await matcher.send(optional_message_at_user(at_user_id, MessageSegment.image(image_bytes)))

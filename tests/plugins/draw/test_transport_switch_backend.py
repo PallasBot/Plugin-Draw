@@ -343,3 +343,23 @@ async def test_auto_cffi_eof_retries_once_via_httpx_with_draw_budget(
     assert retry_calls == ["httpx"]
     cffi_post.assert_awaited_once()
     httpx_post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,expected", [(401, "auth_failed"), (429, "rate_limited"), (503, "provider_unavailable")])
+async def test_terminal_http_failure_retains_safe_reason(monkeypatch, status, expected):
+    from pallas_plugin_draw.draw_route_observation import current_draw_failure, draw_route_observation
+
+    async def post_request(*_args):
+        return status, '{"error":{"message":"SECRET private body"}}'
+
+    metadata = {}
+    token = draw_route_observation.set(metadata)
+    try:
+        ok, _ = await _run_attempts(monkeypatch, [_backend("primary")], post_request)
+        assert not ok
+        assert current_draw_failure() == expected
+        assert metadata["last_http_status"] == str(status)
+        assert "SECRET" not in str(metadata)
+    finally:
+        draw_route_observation.reset(token)

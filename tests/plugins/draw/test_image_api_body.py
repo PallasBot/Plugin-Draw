@@ -171,3 +171,26 @@ def test_generations_payload_omits_response_format_when_configured() -> None:
     opts = ImageGenRequestOptions(response_format="b64_json")
     payload = generations_payload("p", [], model="m", backend=backend, options=opts)
     assert "response_format" not in payload
+
+
+@pytest.mark.asyncio
+async def test_failed_image_download_records_safe_reason():
+    from pallas_plugin_draw.draw_route_observation import current_draw_failure, draw_route_observation
+
+    matcher = MagicMock()
+    matcher.finish = AsyncMock()
+    matcher.send = AsyncMock()
+    client = AsyncMock()
+    client.get.return_value = MagicMock(status_code=503)
+    metadata = {}
+    token = draw_route_observation.set(metadata)
+    try:
+        ok = await reply_from_image_api_json(
+            matcher, client, '{"data":[{"url":"https://example.test/SECRET"}]}', finish_on_error=False
+        )
+        assert not ok
+        assert current_draw_failure() == "download_failed"
+        assert "SECRET" not in str(metadata)
+        matcher.send.assert_not_called()
+    finally:
+        draw_route_observation.reset(token)

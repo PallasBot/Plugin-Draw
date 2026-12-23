@@ -42,7 +42,14 @@ def on_draw_media_task_success(task: dict[str, Any], image_bytes: bytes, group_i
     )
     persist_user = task.get("user_id")
     if persist_user is not None:
-        image_api.schedule_persist_generated_draw(image_bytes, int(group_id), int(persist_user))
+        image_api.schedule_persist_generated_draw(
+            image_bytes,
+            int(group_id),
+            int(persist_user),
+            bot_id=int(task.get("bot_id")) if str(task.get("bot_id") or "").isdigit() else 0,
+            request_id=task.get("request_id"),
+            submitted_at=task.get("start_time"),
+        )
     if task.get("count_usage"):
         usage_user = task.get("user_id")
         if usage_user is not None:
