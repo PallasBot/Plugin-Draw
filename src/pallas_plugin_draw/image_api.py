@@ -25,6 +25,7 @@ from pallas.api.messages import user_failure_reply
 from pallas.core.foundation.logging import log_rate_limited
 
 from .config import ImageApiBackend, image_gen_config
+from .draw_route_observation import record_draw_delivered, record_draw_processed
 from .image_request_options import ImageGenRequestOptions
 from .replies import DRAW_VAGUE_REPLY
 
@@ -737,6 +738,7 @@ async def reply_from_image_api_json(
     persist_draw: tuple[int, int] | None = None,
     *,
     finish_on_error: bool = True,
+    route_backend: ImageApiBackend | None = None,
 ) -> bool:
     try:
         data = json.loads(body_text)
@@ -780,9 +782,11 @@ async def reply_from_image_api_json(
                 image_bytes[:16],
             )
             return False
+        record_draw_processed(data.get("model"), route_backend)
         await matcher.send(optional_message_at_user(at_user_id, MessageSegment.image(image_bytes)))
         if persist_draw:
             schedule_persist_generated_draw(image_bytes, persist_draw[0], persist_draw[1])
+        record_draw_delivered()
         return True
 
     if raw:

@@ -371,6 +371,24 @@ async def test_direct_draw_observation_terminal_result(observed_draw, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_new_draw_observer_receives_only_original_user_words(observed_draw, monkeypatch):
+    from pallas.api import platform
+
+    mod, matcher, events = observed_draw
+
+    async def begin(request_id, *, user_request=None, **identity):
+        events.append(("begin", request_id, identity))
+        assert user_request == "private prompt"
+
+    monkeypatch.setattr(platform, "begin_local_draw_observation", begin)
+    monkeypatch.setattr(mod, "pallas_draw_execute", AsyncMock(return_value=True))
+    await _run_observed(mod, matcher)
+    assert [event[0] for event in events] == ["begin", "finish"]
+    assert "private" not in str(events)
+    assert events[1][2]["succeeded"] is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["timeout", "exception", "finished", "cancelled"])
 async def test_draw_observation_preserves_exception_and_cleanup(observed_draw, monkeypatch, failure):
     import asyncio
@@ -536,7 +554,7 @@ async def test_draw_gateway_fallback_real_ledger_and_send(observed_draw, monkeyp
         type(mod.image_gen_config),
         "api_backends",
         lambda _self: [
-            ImageApiBackend(base_url=f"https://{name}.example/", api_key="private-key", model="m", label=name)
+            ImageApiBackend(base_url=f"https://{name}.example/", api_key="private-key", model=f"model-{name}", label=name, provider_id=f"provider-{name}")
             for name in ("primary", "fallback")
         ],
     )
@@ -566,7 +584,7 @@ async def test_draw_gateway_fallback_real_ledger_and_send(observed_draw, monkeyp
             assert row["items"][0]["request_id"] == request_id
         if len(calls) == 1:
             raise httpx.ReadTimeout("private upstream")
-        return 200, json.dumps({"data": [{"b64_json": base64.b64encode(generated).decode()}]})
+        return 200, json.dumps({"model": "model-reported", "data": [{"b64_json": base64.b64encode(generated).decode()}]})
 
     monkeypatch.setattr(plugin_gateway, "post_generations_with_transport", post)
     if send_ok:
@@ -585,6 +603,18 @@ async def test_draw_gateway_fallback_real_ledger_and_send(observed_draw, monkeyp
     assert detail["user_id"] == 789 and detail["state"] == expected_state
     assert "private" not in storage.read_text()
     assert not detail.get("callback_received_at")
+    # New Bot records first/last attempt and confirmed returned image independently of delivery.
+    import inspect
+    if "routing" in inspect.signature(observation.finish_local_draw_observation).parameters:
+        info = detail["details"]
+        assert info["requested_model"] == "model-primary"
+        assert info["requested_gateway"] == "primary"
+        assert info["last_model"] == "model-fallback"
+        assert info["last_provider"] == "provider-fallback"
+        assert info["processed_gateway"] == "fallback"
+        assert info["response_model"] == "model-reported"
+        assert info["route_fallback"] is True
+        assert info.get("delivered_gateway") == ("fallback" if send_ok else None)
     assert ledger.list_media_tasks(bot_id=124, capability="draw")["count"] == 0
 
 @pytest.fixture

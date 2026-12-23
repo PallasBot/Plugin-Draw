@@ -380,6 +380,7 @@ async def run_backend_param_attempts(
                     at_user_id=reply_at,
                     persist_draw=(usage_key[0], usage_key[1]),
                     finish_on_error=not still_retrying,
+                    route_backend=backend,
                 ):
                     logger.info(
                         format_plugin_event(

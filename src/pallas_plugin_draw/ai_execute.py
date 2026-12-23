@@ -58,6 +58,7 @@ async def run_ai_service_draw(
     gen_prompt: str,
     ref_urls: list[str],
     deadline: DrawDeadline,
+    user_request: str | None = None,
 ) -> AiDrawRunResult:
     if ai_runtime_circuit_is_open():
         circuit = ai_runtime_circuit_status()
@@ -90,6 +91,7 @@ async def run_ai_service_draw(
         timeout_sec=request_timeout_for_deadline(deadline.remaining_seconds()),
         count_usage=count_usage,
         gateway=gateway_payload_from_backends(cfg.api_backends()),
+        user_request=user_request,
     )
     if ai_result.pending_callback:
         return AiDrawRunResult(handled=True, image_sent=True)

@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import re
 import time
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from pallas.core.foundation.logging import log_rate_limited
 from .afdian_bridge import resolve_draw_quota
 from .config import active_image_gen_settings, image_gen_config
 from .draw_attempts import DrawDeadline, DrawTotalTimeoutError
+from .draw_route_observation import draw_route_observation
 from .draw_usage_store import pallas_draw_usage_today
 from .image_api import CffiRequestsError, message_at_user
 from .plugin_gateway import run_plugin_gateway_draw
@@ -402,6 +404,11 @@ async def observe_local_draw(operation: str, request_id: str, **fields) -> None:
     try:
         observe = getattr(platform, operation, None)
         if callable(observe):
+            # Older Bot versions accept only metadata; feature-detect before passing text.
+            supported = inspect.signature(observe).parameters
+            for key in ("user_request", "routing"):
+                if key in fields and key not in supported:
+                    fields.pop(key)
             # Bound ledger overhead independently of the gateway timeout.
             # External cancellation still propagates; a running file write may finish later.
             async with asyncio.timeout(1):
@@ -460,8 +467,10 @@ async def run_pallas_draw_queued(
                 "start_time": time.time(),
                 "timeout_sec": image_gen_config.draw_total_timeout,
             }
+            routing: dict[str, str | bool] = {}
+            route_token = draw_route_observation.set(routing)
             try:
-                await observe_local_draw("begin_local_draw_observation", request_id, **identity)
+                await observe_local_draw("begin_local_draw_observation", request_id, user_request=text, **identity)
                 try:
                     image_sent = await pallas_draw_execute(
                         matcher,
@@ -479,6 +488,7 @@ async def run_pallas_draw_queued(
                         "finish_local_draw_observation",
                         request_id,
                         **identity,
+                        routing=dict(routing),
                         succeeded=False,
                         failure_class="timeout",
                     )
@@ -488,6 +498,7 @@ async def run_pallas_draw_queued(
                         "finish_local_draw_observation",
                         request_id,
                         **identity,
+                        routing=dict(routing),
                         succeeded=False,
                         failure_class="task_failed",
                     )
@@ -498,6 +509,7 @@ async def run_pallas_draw_queued(
                         "finish_local_draw_observation",
                         request_id,
                         **identity,
+                        routing=dict(routing),
                         succeeded=image_sent is True,
                         failure_class=None if image_sent is True else "task_failed",
                     )
@@ -508,11 +520,13 @@ async def run_pallas_draw_queued(
                         "finish_local_draw_observation",
                         request_id,
                         **identity,
+                        routing=dict(routing),
                         succeeded=False,
                         failure_class="cancelled",
                     )
                 raise
             finally:
+                draw_route_observation.reset(route_token)
                 logger.info("Draw request [{}] ended result={}", request_id, result)
     except FinishedException:
         raise

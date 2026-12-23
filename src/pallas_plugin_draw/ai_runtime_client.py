@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import time
 import uuid
@@ -224,6 +225,7 @@ async def generate_image_via_ai_service(
     timeout_sec: float,
     count_usage: bool = False,
     gateway: dict | None = None,
+    user_request: str | None = None,
 ) -> AiImageResult:
     from pallas.api.config import TaskManager
 
@@ -252,6 +254,11 @@ async def generate_image_via_ai_service(
                 "start_time": time.time(),
                 "count_usage": count_usage,
             },
+            **(
+                {"user_request": user_request}
+                if user_request is not None and "user_request" in inspect.signature(TaskManager.add_task).parameters
+                else {}
+            ),
         )
     try:
         response = await client.post(

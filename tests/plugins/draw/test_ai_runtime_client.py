@@ -134,6 +134,28 @@ async def test_generate_image_task_mode_registers_callback_task(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
+async def test_generate_image_task_uses_explicit_user_request_not_combined_prompt(monkeypatch):
+    captured = []
+
+    async def add_task(request_id, task, *, user_request=None):
+        captured.append((task, user_request))
+
+    monkeypatch.setattr("pallas.api.config.TaskManager.add_task", add_task)
+    response = MagicMock()
+    response.json.return_value = {"result_state": "accepted", "task_id": "task"}
+    response.raise_for_status = MagicMock()
+    client = AsyncMock(spec=httpx.AsyncClient)
+    client.post = AsyncMock(return_value=response)
+    result = await generate_image_via_ai_service(
+        client, bot_id=1, group_id=2, user_id=3, prompt="combined model instructions and ref URL",
+        ref_urls=["https://example.com/reference"], timeout_sec=120.0, user_request="原始文字需求",
+    )
+    assert result.pending_callback
+    assert captured[0][1] == "原始文字需求"
+    assert "combined model" not in str(captured) and "reference" not in str(captured)
+
+
+@pytest.mark.asyncio
 async def test_generate_image_task_mode_submit_failed_removes_task(monkeypatch: pytest.MonkeyPatch) -> None:
     add_task = AsyncMock()
     remove_task = AsyncMock()

@@ -18,6 +18,7 @@ from .draw_attempts import (
     http_status_edits_unsupported,
     run_backend_param_attempts,
 )
+from .draw_route_observation import record_draw_attempt
 from .image_api import (
     download_reference_images,
     generations_payload,
@@ -105,6 +106,7 @@ async def run_plugin_gateway_draw(
                 *,
                 eof_retry: bool = False,
             ) -> tuple[int, str]:
+                record_draw_attempt(backend, backend.model)
                 return await post_edits_with_transport(
                     http_client,
                     blobs,
@@ -175,6 +177,7 @@ async def run_plugin_gateway_draw(
             backend=backend,
             options=req_opts,
         )
+        record_draw_attempt(backend, backend.model or payload_model)
         return await post_generations_with_transport(
             http_client,
             gen_ep,
