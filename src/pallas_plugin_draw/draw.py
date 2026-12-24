@@ -121,6 +121,70 @@ def qq_avatar_url(user_id: int) -> str:
     return f"https://q.qlogo.cn/g?b=qq&nk={user_id}&s=0"
 
 
+# 指明头像或佩戴/修改动作才使用头像；「给我画一只猫」仍是纯文字生图。
+_AVATAR_OWNER = r"(?P<owner>我自己|你自己|自己|牛牛|我|你)"
+_AVATAR_EXPLICIT_RE = re.compile(rf"^(?:请|麻烦)?\s*(?:给|把|用|拿|将|帮)?\s*{_AVATAR_OWNER}(?:的)?头像")
+_AVATAR_REQUEST_RE = re.compile(
+    rf"^(?:请|麻烦)?\s*给\s*{_AVATAR_OWNER}\s*(?:"
+    r"戴|加上|添加|换上|换个|换成|改成|改个|贴上|装上|穿上|P上|p上|"
+    r"画(?:上|个|一个|一顶|顶|一副|副|一条|条|一对|对)?\s*"
+    r"(?:圣诞帽|帽子|帽|眼镜|墨镜|围巾|口罩|耳环|头饰|发饰|皇冠|王冠|蝴蝶结|"
+    r"发型|胡子|领结|领带|衣服|外套))"
+)
+
+
+def draw_avatar_from_text(text: str, *, user_id: int, bot_id: int) -> int | None:
+    match = _AVATAR_EXPLICIT_RE.match(text) or _AVATAR_REQUEST_RE.match(text)
+    if match is None:
+        return None
+    return bot_id if match.group("owner") in {"你", "你自己", "牛牛"} else user_id
+
+
+def draw_command_at_ids(args: Message, event: GroupMessageEvent) -> list[int]:
+    """命令后的 @ 可作头像目标，包括被协议适配器移除的末尾 @bot。"""
+    # 原消息可能包含唤醒 @bot；只能读取命令前缀之后的 at，不能把唤醒当作素材。
+    original = getattr(event, "original_message", None) or event.get_message()
+    found_prefix = False
+    ids: list[int] = []
+    for seg in original:
+        if not found_prefix:
+            if seg.type == "text" and re.match(r"^\s*牛牛画画(?:\s|$)", str(seg.data.get("text") or "")):
+                found_prefix = True
+            continue
+        if seg.type == "at":
+            ids.extend(extract_at_user_ids(Message(seg)))
+    return ids if found_prefix else extract_at_user_ids(args)
+
+
+def resolve_draw_input(args: Message, event: GroupMessageEvent) -> tuple[str, list[str]]:
+    text = args.extract_plain_text().strip()
+    ref_urls = extract_image_urls_from_messages(args, event.reply.message if event.reply else None)
+    if ref_urls:
+        return text, ref_urls
+
+    # 附图 > 显式 @（含文本 QQ） > 明确本人/牛牛头像请求 > 回复者头像。
+    # @all/零值无头像；实际用户 ID 来自事件，不根据昵称猜测。
+    at_ids = draw_command_at_ids(args, event)
+    text_qq_ids, cleaned_text = extract_at_qq_from_text(text)
+    if text_qq_ids:
+        text = cleaned_text
+    bot_id = int(event.self_id)
+    targets = at_ids + text_qq_ids
+    # 前缀唤醒已排除；末尾 @牛牛 与明确的「给我」并存时，以本人为准。
+    avatar_user_id = next((uid for uid in targets if uid > 0 and uid != bot_id), None)
+    if avatar_user_id is None:
+        avatar_user_id = draw_avatar_from_text(text, user_id=int(event.user_id), bot_id=bot_id)
+    if avatar_user_id is None and bot_id in targets:
+        avatar_user_id = bot_id
+    if avatar_user_id is None and event.reply and event.reply.sender:
+        reply_uid = event.reply.sender.user_id
+        if reply_uid is not None and int(reply_uid) > 0:
+            avatar_user_id = int(reply_uid)
+    if avatar_user_id is not None:
+        ref_urls.append(qq_avatar_url(avatar_user_id))
+    return text, ref_urls
+
+
 def build_draw_gen_prompt(text: str, ref_urls: list[str]) -> str:
     cfg = image_gen_config
     default_prompt = (cfg.default_edit_prompt or "生成图像").strip()
@@ -308,41 +372,13 @@ async def pallas_draw_handle(bot: Bot, event: GroupMessageEvent, args: Message =
     count_usage = decision.count_usage
     paid_credit = decision.paid_credit
 
-    text = args.extract_plain_text().strip()
-    ref_urls = extract_image_urls_from_messages(args, event.reply.message if event.reply else None)
-
-    # 如果没有图片参考，尝试用 @ 或回复对象的头像作为参考图
-    if not ref_urls:
-        # 合并 at 段和纯文本 @QQ 号
-        at_ids = extract_at_user_ids_from_messages(args)
-        text_qq_ids: list[int] = []
-        cleaned_text = text
-        if "@" in text:
-            text_qq_ids, cleaned_text = extract_at_qq_from_text(text)
-        all_at_ids = at_ids + text_qq_ids
-        if text_qq_ids:
-            text = cleaned_text  # 从提示词中去掉 @QQ 号
-
-        avatar_user_id: int | None = None
-        if all_at_ids:
-            # 取第一个不是 bot 自己的 @ 用户
-            bot_self = int(event.self_id)
-            for aid in all_at_ids:
-                if aid != bot_self:
-                    avatar_user_id = aid
-                    break
-        if avatar_user_id is None and event.reply and event.reply.sender:
-            reply_uid = event.reply.sender.user_id
-            if reply_uid != int(event.self_id):
-                avatar_user_id = reply_uid
-        if avatar_user_id is not None:
-            ref_urls.append(qq_avatar_url(avatar_user_id))
+    text, ref_urls = resolve_draw_input(args, event)
 
     if not text and not ref_urls:
         await pallas_draw.finish(
             message_at_user(
                 user_id,
-                "想画什么？例如：牛牛画画 一只小羊。\n也可以附上参考图，或回复带图消息再发「牛牛画画」。",
+                "想画什么？例如：牛牛画画 一只小羊。\n也可附图、回复图片，或指定本人、牛牛和 @ 群友的头像。",
             )
         )
 

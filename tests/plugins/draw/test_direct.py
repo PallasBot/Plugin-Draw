@@ -91,3 +91,32 @@ async def test_direct_draw_falls_back_for_a_glued_prefix() -> None:
 
     assert result.fallback_to_matcher is True
     assert result.fallback_reason == "invalid_command_shape"
+
+
+@pytest.mark.asyncio
+async def test_direct_draw_ignores_wakeup_at_but_keeps_explicit_bot_target(monkeypatch):
+    from pallas_plugin_draw import direct
+    from pallas_plugin_draw.draw import qq_avatar_url, resolve_draw_input
+
+    seen = []
+
+    async def spy(_bot, event, args):
+        seen.append(resolve_draw_input(args, event)[1])
+
+    monkeypatch.setattr(direct, "pallas_draw_handle", spy)
+    wake = MessageSegment.at(1001)
+    # 模拟协议 adapter 剥离开头和/或末尾唤醒 @，原消息仍然保留。
+    for text, original, expected in (
+        ("牛牛画画 小羊", wake + MessageSegment.text(" 牛牛画画 小羊"), []),
+        (
+            "牛牛画画 给 戴帽子",
+            wake + MessageSegment.text(" 牛牛画画 给 ") + wake + MessageSegment.text(" 戴帽子"),
+            [qq_avatar_url(1001)],
+        ),
+        ("牛牛画画 戴帽子", MessageSegment.text("牛牛画画 戴帽子") + wake, [qq_avatar_url(1001)]),
+    ):
+        context = make_context(Message(text))
+        context.event.original_message = Message(original)
+        result = await direct.draw(context)
+        await result.effects[0].run()
+        assert seen[-1] == expected
