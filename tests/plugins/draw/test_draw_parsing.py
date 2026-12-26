@@ -42,6 +42,11 @@ def test_avatar_resolution_uses_explicit_targets_without_changing_plain_generati
         ("给自己的头像加个帽子", sender),
         ("把你的头像改成水彩风格", bot),
         ("给我画一只猫", None),
+        ("给我画个眼镜蛇", None),
+        ("给我画个帽子商店", None),
+        ("给我画个皇冠形状的蛋糕", None),
+        ("给我画个圣诞帽吧！", sender),
+        ("给我画个圣诞帽，红色的", sender),
         ("一只戴圣诞帽的小羊", None),
         ("给 @30003 戴圣诞帽", other),
     ):
