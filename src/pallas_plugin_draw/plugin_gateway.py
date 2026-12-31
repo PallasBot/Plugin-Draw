@@ -64,6 +64,7 @@ async def run_plugin_gateway_draw(
         cfg.ref_download_timeout,
         max(1.0, deadline.remaining_seconds()),
     )
+    original_refs = ref_urls
     ref_result = await resolve_reference_urls_for_upstream(
         http_client,
         ref_urls,
@@ -97,7 +98,9 @@ async def run_plugin_gateway_draw(
                 )
             # 帕拉斯内置参考图需要把角色约束同时传给 edits 网关，避免仅凭立绘被
             # 模型理解成真实奶牛。普通参考图继续沿用用户原始编辑文案。
-            edit_prompt = gen_prompt if gen_prompt.strip() != text.strip() else (text.strip() or default_prompt)
+            edit_prompt = (
+                gen_prompt if all(u.startswith("data:") for u in original_refs) else (text.strip() or default_prompt)
+            )
             edit_backends = image_backends_with_endpoint(backends, image_edits_endpoint)
             edits_abort = [False]
 

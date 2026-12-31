@@ -37,7 +37,7 @@ from .draw_attempts import DrawDeadline, DrawTotalTimeoutError
 from .draw_route_observation import current_draw_failure, draw_route_observation, record_draw_failure
 from .draw_usage_store import pallas_draw_usage_today
 from .image_api import CffiRequestsError, message_at_user
-from .pallas_reference import is_pallas_character_request, pallas_prompt, pallas_reference_data_url
+from .pallas_reference import draw_reference, is_pallas_character_request, pallas_prompt, pallas_reference_data_url
 from .plugin_gateway import run_plugin_gateway_draw
 from .replies import DRAW_VAGUE_REPLY
 from .runtime_state import DrawPendingSlot, acquire_draw_pending_slot, release_draw_pending_slot
@@ -194,6 +194,8 @@ def resolve_draw_input(args: Message, event: GroupMessageEvent) -> tuple[str, li
 def build_draw_gen_prompt(text: str, ref_urls: list[str]) -> str:
     cfg = image_gen_config
     default_prompt = (cfg.default_edit_prompt or "生成图像").strip()
+    if any(u.startswith("https://q.qlogo.cn/g?") for u in ref_urls):
+        return text.strip() or default_prompt
     if cfg.merge_reference_urls_into_prompt:
         # 内置参考图已经以内联数据传输，不能把整张图片的 base64 塞进提示词。
         prompt_refs = [u for u in ref_urls if not u.startswith(("data:", "base64://"))]
@@ -608,6 +610,10 @@ async def pallas_draw_execute(
 ) -> bool:
     cfg = image_gen_config
     group_id = usage_key[0]
+    if not ref_urls:
+        portrait = await asyncio.to_thread(draw_reference, text)
+        if portrait:
+            ref_urls = [portrait]
     gen_prompt = build_draw_gen_prompt(text, ref_urls)
     deadline = DrawDeadline(cfg.draw_total_timeout)
     req_timeout = cfg.request_timeout

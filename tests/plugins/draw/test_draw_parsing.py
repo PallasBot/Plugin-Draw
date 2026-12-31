@@ -101,3 +101,36 @@ def test_pallas_avatar_edit_keeps_avatar_reference_only() -> None:
     _, refs = resolve_draw_input(Message("给牛牛戴上围巾"), event)
 
     assert refs == [qq_avatar_url(bot_id)]
+
+
+def test_operator_catalog_adds_game_and_role_context() -> None:
+    from pallas_plugin_draw.pallas_reference import character_prompt, find_character
+
+    operator = find_character("新年帕拉斯")
+    assert operator is not None
+    assert operator["game"] == "arknights"
+    assert "明日方舟" in character_prompt("新年帕拉斯")
+
+    endfield = find_character("佩丽卡")
+    assert endfield is not None
+    assert endfield["game"] == "endfield"
+    assert "终末地" in character_prompt("佩丽卡在新年庆典")
+
+
+def test_character_context_respects_avatar_and_plain_scenes():
+    from pallas_plugin_draw.draw import build_draw_gen_prompt, qq_avatar_url
+    from pallas_plugin_draw.pallas_reference import find_character
+
+    assert find_character("新年红灯笼") is None
+    assert find_character("明日方舟的年")["name"] == "年"
+    assert "帕拉斯" not in build_draw_gen_prompt("给牛牛戴上围巾", [qq_avatar_url(123)])
+
+
+def test_character_lookup_observes_updated_catalog(monkeypatch):
+    from pallas_plugin_draw import pallas_reference as ref
+
+    rows = [{"game": "endfield", "name": "测试干员", "id": "chr_001_test"}]
+    monkeypatch.setattr(ref, "character_catalog", lambda: tuple(rows))
+    assert ref.find_character("测试干员穿新衣")["id"] == "chr_001_test"
+    rows.clear()
+    assert ref.find_character("测试干员穿新衣") is None

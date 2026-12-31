@@ -1,0 +1,5 @@
+Character catalog sources:
+- Arknights: https://github.com/Kengxxiao/ArknightsGameData (zh_CN/gamedata/excel/character_table.json)
+- Arknights: Endfield: https://github.com/NagiYume/AKEDatabase and https://data.akedata.wiki/
+
+The catalog stores names and gameplay metadata only. Game data, names, trademarks and related images remain the property of their respective rights holders. Refresh this generated snapshot when upstream data changes.
