@@ -79,13 +79,13 @@ def test_pallas_character_request_adds_builtin_reference_but_real_cow_does_not()
     from pallas_plugin_draw.draw import build_draw_gen_prompt, resolve_draw_input
 
     event = SimpleNamespace(user_id=20002, self_id=10001, reply=None, get_message=lambda: Message())
-    _, pallas_refs = resolve_draw_input(Message("画一只牛牛在山顶喝酒"), event)
+    _, pallas_refs = resolve_draw_input(Message("新年牛牛"), event)
     _, cow_refs = resolve_draw_input(Message("画一只牛在山顶吃草"), event)
 
     assert pallas_refs
     assert pallas_refs[0].startswith("data:image/png;base64,")
     assert cow_refs == []
-    prompt = build_draw_gen_prompt("画一只牛牛在山顶喝酒", pallas_refs)
+    prompt = build_draw_gen_prompt("新年牛牛", pallas_refs)
     assert "帕拉斯" in prompt
     assert "不要画成真实奶牛" in prompt
     assert prompt != "画一只牛牛在山顶喝酒"
