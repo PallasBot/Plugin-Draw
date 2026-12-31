@@ -1,0 +1,5 @@
+Reference image: Pallas (Arknights), base operator artwork.
+
+Source mirror: https://github.com/Aceship/Arknight-Images/blob/master/characters/char_485_pallas_1.png
+Upstream raw URL: https://raw.githubusercontent.com/Aceship/Arknight-Images/master/characters/char_485_pallas_1.png
+The character artwork is owned by its original copyright holder. This file is bundled only as an optional reference image for fan-art generation in Pallas-Bot.

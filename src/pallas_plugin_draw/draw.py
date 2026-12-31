@@ -37,6 +37,7 @@ from .draw_attempts import DrawDeadline, DrawTotalTimeoutError
 from .draw_route_observation import current_draw_failure, draw_route_observation, record_draw_failure
 from .draw_usage_store import pallas_draw_usage_today
 from .image_api import CffiRequestsError, message_at_user
+from .pallas_reference import is_pallas_character_request, pallas_prompt, pallas_reference_data_url
 from .plugin_gateway import run_plugin_gateway_draw
 from .replies import DRAW_VAGUE_REPLY
 from .runtime_state import DrawPendingSlot, acquire_draw_pending_slot, release_draw_pending_slot
@@ -161,6 +162,8 @@ def resolve_draw_input(args: Message, event: GroupMessageEvent) -> tuple[str, li
     text = args.extract_plain_text().strip()
     ref_urls = extract_image_urls_from_messages(args, event.reply.message if event.reply else None)
     if ref_urls:
+        if is_pallas_character_request(text):
+            ref_urls.append(pallas_reference_data_url())
         return text, ref_urls
 
     # 附图 > 显式 @（含文本 QQ） > 明确本人/牛牛头像请求 > 回复者头像。
@@ -183,6 +186,8 @@ def resolve_draw_input(args: Message, event: GroupMessageEvent) -> tuple[str, li
             avatar_user_id = int(reply_uid)
     if avatar_user_id is not None:
         ref_urls.append(qq_avatar_url(avatar_user_id))
+    elif is_pallas_character_request(text):
+        ref_urls.append(pallas_reference_data_url())
     return text, ref_urls
 
 
@@ -190,9 +195,11 @@ def build_draw_gen_prompt(text: str, ref_urls: list[str]) -> str:
     cfg = image_gen_config
     default_prompt = (cfg.default_edit_prompt or "生成图像").strip()
     if cfg.merge_reference_urls_into_prompt:
-        return " ".join([p for p in [text, *ref_urls] if p])
+        # 内置参考图已经以内联数据传输，不能把整张图片的 base64 塞进提示词。
+        prompt_refs = [u for u in ref_urls if not u.startswith(("data:", "base64://"))]
+        return " ".join([p for p in [pallas_prompt(text), *prompt_refs] if p])
     if text.strip():
-        return text.strip()
+        return pallas_prompt(text)
     if ref_urls:
         return default_prompt
     return default_prompt

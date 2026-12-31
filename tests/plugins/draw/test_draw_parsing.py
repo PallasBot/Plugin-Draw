@@ -71,3 +71,33 @@ def test_avatar_resolution_uses_explicit_targets_without_changing_plain_generati
     args = Message("给你画个圣诞帽") + MessageSegment.at(other)
     event = SimpleNamespace(user_id=sender, self_id=bot, reply=reply, get_message=lambda args=args: args)
     assert resolve_draw_input(args, event)[1] == ["https://example.com/picture.png"]
+
+
+def test_pallas_character_request_adds_builtin_reference_but_real_cow_does_not() -> None:
+    from types import SimpleNamespace
+
+    from pallas_plugin_draw.draw import build_draw_gen_prompt, resolve_draw_input
+
+    event = SimpleNamespace(user_id=20002, self_id=10001, reply=None, get_message=lambda: Message())
+    _, pallas_refs = resolve_draw_input(Message("画一只牛牛在山顶喝酒"), event)
+    _, cow_refs = resolve_draw_input(Message("画一只牛在山顶吃草"), event)
+
+    assert pallas_refs
+    assert pallas_refs[0].startswith("data:image/png;base64,")
+    assert cow_refs == []
+    prompt = build_draw_gen_prompt("画一只牛牛在山顶喝酒", pallas_refs)
+    assert "帕拉斯" in prompt
+    assert "不要画成真实奶牛" in prompt
+    assert prompt != "画一只牛牛在山顶喝酒"
+
+
+def test_pallas_avatar_edit_keeps_avatar_reference_only() -> None:
+    from types import SimpleNamespace
+
+    from pallas_plugin_draw.draw import qq_avatar_url, resolve_draw_input
+
+    bot_id = 10001
+    event = SimpleNamespace(user_id=20002, self_id=bot_id, reply=None, get_message=lambda: Message())
+    _, refs = resolve_draw_input(Message("给牛牛戴上围巾"), event)
+
+    assert refs == [qq_avatar_url(bot_id)]
