@@ -24,6 +24,7 @@ from pallas.core.foundation.logging import log_rate_limited
 
 from .afdian_bridge import apply_usage_after_success
 from .config import ImageApiBackend
+from .draw_progress import draw_stage
 from .draw_route_observation import record_draw_failure, record_draw_http_status
 from .draw_stats_store import (
     record_draw_stats,
@@ -241,6 +242,7 @@ async def run_backend_param_attempts(
     reply_at = resolve_reply_at_user_id(user_id, at_user_id)
     if eof_retry_holder is None:
         eof_retry_holder = [False]
+    attempt_number = 0
     for idx, backend in enumerate(backends):
         if deadline.expired():
             raise DrawTotalTimeoutError
@@ -293,7 +295,11 @@ async def run_backend_param_attempts(
                 try:
                     async with image_gen_semaphore:
                         request_fn = post_retry_request if request_attempt and post_retry_request else post_request
-                        status, body_text = await request_fn(backend, req_opts, req_timeout_cap)
+                        attempt_number += 1
+                        stage_name = "draw_edit" if op == "edits" else "draw_generation"
+                        async with draw_stage(stage_name, attempt_number) as stage:
+                            status, body_text = await request_fn(backend, req_opts, req_timeout_cap)
+                            stage.failed = status != 200
                 except DrawTotalTimeoutError:
                     raise
                 except (

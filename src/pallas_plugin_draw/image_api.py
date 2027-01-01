@@ -25,6 +25,7 @@ from pallas.api.messages import user_failure_reply
 from pallas.core.foundation.logging import log_rate_limited
 
 from .config import ImageApiBackend, image_gen_config
+from .draw_progress import draw_stage
 from .draw_route_observation import (
     record_draw_delivered,
     record_draw_failure,
@@ -705,8 +706,9 @@ def generations_payload(
     if should_send_response_format(backend, opts):
         body["response_format"] = opts.response_format
     merge = image_gen_config.merge_reference_urls_into_prompt
-    if ref_urls and not merge and opts.include_ref_images:
-        body["image"] = ref_urls
+    images = [url for url in ref_urls if not merge or url.startswith("data:")]
+    if images and opts.include_ref_images:
+        body["image"] = images
     return body
 
 
@@ -802,7 +804,8 @@ async def reply_from_image_api_json(
             return False
         record_draw_processed(data.get("model"), route_backend)
         try:
-            await matcher.send(optional_message_at_user(at_user_id, MessageSegment.image(image_bytes)))
+            async with draw_stage("draw_delivery"):
+                await matcher.send(optional_message_at_user(at_user_id, MessageSegment.image(image_bytes)))
         except Exception:
             record_draw_failure("delivery_failed")
             raise
@@ -826,7 +829,9 @@ async def reply_from_image_api_json(
                 await matcher.finish(optional_message_at_user(at_user_id, DRAW_VAGUE_REPLY))
             return False
         try:
-            img_resp = await client.get(remote_url)
+            async with draw_stage("draw_download") as stage:
+                img_resp = await client.get(remote_url)
+                stage.failed = img_resp.status_code != 200
         except httpx.HTTPError:
             img_resp = None
         if img_resp is not None and img_resp.status_code == 200:

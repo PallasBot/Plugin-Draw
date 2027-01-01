@@ -34,10 +34,11 @@ from .afdian_bridge import resolve_draw_quota
 from .config import active_image_gen_settings, image_gen_config
 from .draw_archive import archive_identity
 from .draw_attempts import DrawDeadline, DrawTotalTimeoutError
+from .draw_progress import Progress, draw_stage, progress
 from .draw_route_observation import current_draw_failure, draw_route_observation, record_draw_failure
 from .draw_usage_store import pallas_draw_usage_today
 from .image_api import CffiRequestsError, message_at_user
-from .pallas_reference import draw_reference, is_pallas_character_request, pallas_prompt, pallas_reference_data_url
+from .pallas_reference import character_inputs, is_pallas_character_request, pallas_prompt, pallas_reference_data_url
 from .plugin_gateway import run_plugin_gateway_draw
 from .replies import DRAW_VAGUE_REPLY
 from .runtime_state import DrawPendingSlot, acquire_draw_pending_slot, release_draw_pending_slot
@@ -162,8 +163,6 @@ def resolve_draw_input(args: Message, event: GroupMessageEvent) -> tuple[str, li
     text = args.extract_plain_text().strip()
     ref_urls = extract_image_urls_from_messages(args, event.reply.message if event.reply else None)
     if ref_urls:
-        if is_pallas_character_request(text):
-            ref_urls.append(pallas_reference_data_url())
         return text, ref_urls
 
     # 附图 > 显式 @（含文本 QQ） > 明确本人/牛牛头像请求 > 回复者头像。
@@ -447,6 +446,13 @@ async def observe_local_draw(operation: str, request_id: str, **fields) -> None:
         if callable(observe):
             # Older Bot versions accept only metadata; feature-detect before passing text.
             supported = inspect.signature(observe).parameters
+            if (
+                operation == "finish_local_draw_observation"
+                and "references" in supported
+                and (ctx := progress.get())
+                and ctx.sent
+            ):
+                fields["references"] = ctx.sent
             for key in ("user_request", "routing"):
                 if key in fields and key not in supported:
                     fields.pop(key)
@@ -480,7 +486,7 @@ async def run_pallas_draw_queued(
             logger,
             "info",
             "draw.request_received",
-            "Bot [{}] received a draw request from user [{}] in group [{}]: prompt [{}] chars, [{}] reference images",
+            "Bot [{}] received a draw request from user [{}] in group [{}]: prompt [{}] chars, [{}] initial references",
             bot_id,
             user_id,
             group_id,
@@ -509,6 +515,8 @@ async def run_pallas_draw_queued(
                 "timeout_sec": image_gen_config.draw_total_timeout,
             }
             routing: dict[str, str | bool] = {}
+            tracking = Progress()
+            progress_token = progress.set(tracking)
             route_token = draw_route_observation.set(routing)
             archive_token = archive_identity.set((int(bot_id), request_id, identity["start_time"]))
             try:
@@ -573,6 +581,7 @@ async def run_pallas_draw_queued(
                 raise
             finally:
                 reason = current_draw_failure() if result == "failed" else "-"
+                progress.reset(progress_token)
                 archive_identity.reset(archive_token)
                 draw_route_observation.reset(route_token)
                 logger.info("Draw request [{}] ended result={}, reason [{}]", request_id, result, reason)
@@ -610,12 +619,16 @@ async def pallas_draw_execute(
 ) -> bool:
     cfg = image_gen_config
     group_id = usage_key[0]
-    if not ref_urls:
-        portrait = await asyncio.to_thread(draw_reference, text)
-        if portrait:
-            ref_urls = [portrait]
-    gen_prompt = build_draw_gen_prompt(text, ref_urls)
     deadline = DrawDeadline(cfg.draw_total_timeout)
+    async with draw_stage("draw_references"):
+        if not ref_urls or (
+            len(ref_urls) == 1 and is_pallas_character_request(text) and ref_urls[0] == pallas_reference_data_url()
+        ):
+            gen_prompt, ref_urls = await asyncio.to_thread(character_inputs, text)
+        else:
+            gen_prompt = build_draw_gen_prompt(text, ref_urls)
+        if not gen_prompt:
+            gen_prompt = cfg.default_edit_prompt or "生成图像"
     req_timeout = cfg.request_timeout
     client_timeout = httpx.Timeout(connect=30.0, read=req_timeout, write=req_timeout, pool=req_timeout)
     limits = httpx.Limits(max_connections=max(4, cfg.max_concurrency * 2))

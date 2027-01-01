@@ -134,3 +134,45 @@ def test_character_lookup_observes_updated_catalog(monkeypatch):
     assert ref.find_character("测试干员穿新衣")["id"] == "chr_001_test"
     rows.clear()
     assert ref.find_character("测试干员穿新衣") is None
+
+
+def test_multi_character_reference_order_and_fallback(monkeypatch):
+    from pallas_plugin_draw import pallas_reference as ref
+
+    monkeypatch.setattr(ref, "character_reference", lambda cid: b"test" if cid == "chr_0030_zhuangfy" else None)
+    pallas = ref.pallas_reference_data_url()
+    prompt, images = ref.character_inputs("庄方宜和牛牛、帕拉斯、佩丽卡")
+    assert len(images) == 2 and images[1] == pallas
+    assert "庄方宜" in prompt and "佩丽卡" in prompt and "终末地" in prompt
+    assert "base64" not in prompt
+    assert ref.character_inputs("牛牛和庄方宜")[1] == list(reversed(images))
+    assert [r["name"] for r in ref.find_characters("假日威龙陈和阿米娅")] == ["假日威龙陈", "阿米娅"]
+
+
+def test_costume_single_character_does_not_match_unrelated_words():
+    from pallas_plugin_draw.pallas_reference import find_characters
+
+    assert [row["name"] for row in find_characters("旗袍黍和牛牛")] == ["黍", "帕拉斯"]
+    assert not find_characters("新年红灯笼和山水画")
+
+
+async def test_timeline_and_sent_portraits(monkeypatch):
+    from unittest.mock import AsyncMock
+    from pallas_plugin_draw import draw_progress as dp
+
+    notify = AsyncMock()
+    monkeypatch.setattr(dp.platform, "progress_local_draw_observation", notify, raising=False)
+    token = dp.archive_identity.set((1, "test", 1.0))
+    ctx = dp.progress.set(dp.Progress())
+    try:
+        dp.progress.get().portraits["data:image/png;base64,AAAA"] = "黍"
+        dp.mark_sent(["https://example.com/a", "data:image/png;base64,AAAA"])
+        assert dp.progress.get().sent == [("黍", "data:image/png;base64,AAAA")]
+        dp.mark_sent([])
+        assert not dp.progress.get().sent
+        async with dp.draw_stage("draw_edit", attempt=2) as stage:
+            stage.failed = True
+        assert [c.kwargs["status"] for c in notify.await_args_list] == ["started", "failed"]
+    finally:
+        dp.progress.reset(ctx)
+        dp.archive_identity.reset(token)
