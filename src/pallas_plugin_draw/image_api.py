@@ -25,7 +25,7 @@ from pallas.api.messages import user_failure_reply
 from pallas.core.foundation.logging import log_rate_limited
 
 from .config import ImageApiBackend, image_gen_config
-from .draw_progress import draw_stage
+from .draw_progress import Stage, draw_stage
 from .draw_route_observation import (
     record_draw_delivered,
     record_draw_failure,
@@ -672,7 +672,7 @@ async def download_reference_images(
     ref_urls: list[str],
     *,
     download_timeout: float | None = None,
-) -> list[bytes]:
+) -> list[tuple[str, bytes]]:
     if not ref_urls:
         return []
     ref_timeout = download_timeout if download_timeout is not None else image_gen_config.ref_download_timeout
@@ -681,7 +681,7 @@ async def download_reference_images(
         return await bytes_from_image_reference(client, url, download_timeout=ref_timeout)
 
     results = await asyncio.gather(*(one(u) for u in ref_urls))
-    return [b for b in results if b]
+    return [(url, b) for url, b in zip(ref_urls, results, strict=True) if b]
 
 
 def generations_payload(
@@ -758,6 +758,7 @@ async def reply_from_image_api_json(
     *,
     finish_on_error: bool = True,
     route_backend: ImageApiBackend | None = None,
+    generation_stage: Stage | None = None,
 ) -> bool:
     try:
         data = json.loads(body_text)
@@ -802,6 +803,8 @@ async def reply_from_image_api_json(
                 len(image_bytes),
             )
             return False
+        if generation_stage:
+            await generation_stage.finish()
         record_draw_processed(data.get("model"), route_backend)
         try:
             async with draw_stage("draw_delivery"):

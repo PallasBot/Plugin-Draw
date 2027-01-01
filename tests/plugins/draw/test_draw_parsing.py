@@ -176,3 +176,36 @@ async def test_timeline_and_sent_portraits(monkeypatch):
     finally:
         dp.progress.reset(ctx)
         dp.archive_identity.reset(token)
+
+
+def test_partial_reference_renumbering_preserves_user_text():
+    from pallas_plugin_draw.plugin_gateway import reference_prompt
+
+    prompt = "参考图1对应甲；参考图2对应乙。用户场景要求：参考图1对应原文"
+    assert reference_prompt(prompt, ["a", "b"], ["b"]) == "甲；参考图1对应乙。用户场景要求：参考图1对应原文"
+    assert reference_prompt(prompt, ["a", "b"], []) == "甲；乙。用户场景要求：参考图1对应原文"
+
+
+async def test_portrait_timeout_stops_before_second_download(monkeypatch):
+    import asyncio
+    import threading
+    import pytest
+    from pallas_plugin_draw import draw, pallas_reference
+    from types import SimpleNamespace
+
+    calls = []
+    release = threading.Event()
+
+    def slow(row):
+        calls.append(row["name"])
+        release.wait(1)
+
+    monkeypatch.setattr(pallas_reference, "portrait_for", slow)
+    deadline = SimpleNamespace(remaining_seconds=lambda: 0.08, expired=lambda: release.is_set())
+    try:
+        with pytest.raises(draw.DrawTotalTimeoutError):
+            await draw.prepare_character_inputs("阿米娅和庄方宜", deadline)
+    finally:
+        release.set()
+    await asyncio.sleep(0.05)
+    assert calls == ["阿米娅"]

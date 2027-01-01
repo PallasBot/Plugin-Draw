@@ -143,6 +143,7 @@ async def test_draw_handle_skips_entire_command_when_message_scrub_blocked(monke
     monkeypatch.setattr(mod, "try_claim_group_message_once", fake_claim)
     monkeypatch.setattr(mod.pallas_draw, "send", fake_send)
 
+    monkeypatch.setattr(mod, "observe_local_draw", AsyncMock())
     await mod.pallas_draw_handle(
         SimpleNamespace(self_id="123"),
         _make_event(body="牛牛画画 badword"),
@@ -151,6 +152,10 @@ async def test_draw_handle_skips_entire_command_when_message_scrub_blocked(monke
 
     assert called is False
     assert sent is False
+    begin, finish = mod.observe_local_draw.await_args_list
+    assert begin.kwargs["user_request"] == "badword"
+    assert begin.args[1] == finish.args[1]
+    assert finish.kwargs["failure_class"] == "local_content_rejected"
 
 
 @pytest.mark.asyncio

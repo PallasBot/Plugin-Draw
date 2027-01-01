@@ -8,8 +8,12 @@ import operator
 import re
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .draw_progress import progress
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 try:
     from pallas.api.data_packs import character_catalog, character_reference
@@ -122,13 +126,17 @@ def role_description(row: dict) -> str:
     return "，".join(details)
 
 
-def character_inputs(text: str, *, portraits: bool = True) -> tuple[str, list[str]]:
+def character_inputs(
+    text: str, *, portraits: bool = True, expired: Callable[[], bool] | None = None
+) -> tuple[str, list[str]]:
     roles = find_characters(text)
     if not roles:
         return text.strip(), []
     images = []
     descriptions = []
     for index, row in enumerate(roles):
+        if expired and expired():
+            raise TimeoutError
         image = portrait_for(row) if portraits and index < MAX_PORTRAITS else None
         if image:
             images.append(image)

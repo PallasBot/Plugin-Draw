@@ -26,7 +26,6 @@ from pallas.api.platform import (
 )
 from pallas.api.safety import (
     is_message_scrub_blocked_async,
-    scrub_intercept_log_preview,
 )
 from pallas.core.foundation.logging import log_rate_limited
 
@@ -348,11 +347,17 @@ async def pallas_draw_handle(bot: Bot, event: GroupMessageEvent, args: Message =
         plain_text=scrub_plain,
         raw_message=scrub_plain,
     ):
-        pv = scrub_intercept_log_preview(scrub_plain, scrub_plain)
-        logger.info(
-            f"bot [{event.self_id}] draw command skipped (message_scrub) in group [{event.group_id}] "
-            f"user [{event.user_id}] msg_id [{event.message_id}] preview [{pv}]"
+        request_id = uuid4().hex
+        identity = {"bot_id": str(bot_id), "group_id": group_id, "user_id": user_id, "start_time": time.time()}
+        await observe_local_draw("begin_local_draw_observation", request_id, user_request=scrub_plain, **identity)
+        await observe_local_draw(
+            "finish_local_draw_observation",
+            request_id,
+            **identity,
+            succeeded=False,
+            failure_class="local_content_rejected",
         )
+        logger.info("Draw request [{}] was blocked by the local content filter", request_id)
         return
 
     backends = active_image_gen_settings().api_backends()
@@ -607,6 +612,14 @@ async def run_pallas_draw_queued(
         await reservation.cleanup(image_sent=image_sent)
 
 
+async def prepare_character_inputs(text: str, deadline: DrawDeadline) -> tuple[str, list[str]]:
+    try:
+        async with asyncio.timeout(deadline.remaining_seconds()):
+            return await asyncio.to_thread(character_inputs, text, expired=deadline.expired)
+    except TimeoutError as exc:
+        raise DrawTotalTimeoutError from exc
+
+
 async def pallas_draw_execute(
     matcher,
     bot_id: int,
@@ -624,7 +637,7 @@ async def pallas_draw_execute(
         if not ref_urls or (
             len(ref_urls) == 1 and is_pallas_character_request(text) and ref_urls[0] == pallas_reference_data_url()
         ):
-            gen_prompt, ref_urls = await asyncio.to_thread(character_inputs, text)
+            gen_prompt, ref_urls = await prepare_character_inputs(text, deadline)
         else:
             gen_prompt = build_draw_gen_prompt(text, ref_urls)
         if not gen_prompt:

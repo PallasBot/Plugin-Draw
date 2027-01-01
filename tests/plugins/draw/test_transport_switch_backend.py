@@ -363,3 +363,26 @@ async def test_terminal_http_failure_retains_safe_reason(monkeypatch, status, ex
         assert "SECRET" not in str(metadata)
     finally:
         draw_route_observation.reset(token)
+
+
+async def test_invalid_success_response_fails_generation_stage(monkeypatch):
+    from pallas_plugin_draw import draw_progress as dp
+    from pallas_plugin_draw import image_api
+
+    notify = AsyncMock()
+    monkeypatch.setattr(dp.platform, "progress_local_draw_observation", notify, raising=False)
+    token = dp.archive_identity.set((1, "test", 1.0))
+
+    async def post(*args):
+        monkeypatch.setattr(
+            "pallas_plugin_draw.draw_attempts.reply_from_image_api_json", image_api.reply_from_image_api_json
+        )
+        return 200, '{"data":[{"b64_json":"YQ=="}]}'
+
+    try:
+        ok, _ = await _run_attempts(monkeypatch, [_backend("primary")], post)
+        assert not ok
+        statuses = [c.kwargs["status"] for c in notify.await_args_list if c.kwargs["stage"] == "draw_generation"]
+        assert statuses and "failed" in statuses and "completed" not in statuses
+    finally:
+        dp.archive_identity.reset(token)

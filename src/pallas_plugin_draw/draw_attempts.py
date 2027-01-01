@@ -24,7 +24,7 @@ from pallas.core.foundation.logging import log_rate_limited
 
 from .afdian_bridge import apply_usage_after_success
 from .config import ImageApiBackend
-from .draw_progress import draw_stage
+from .draw_progress import Stage, emit
 from .draw_route_observation import record_draw_failure, record_draw_http_status
 from .draw_stats_store import (
     record_draw_stats,
@@ -297,9 +297,15 @@ async def run_backend_param_attempts(
                         request_fn = post_retry_request if request_attempt and post_retry_request else post_request
                         attempt_number += 1
                         stage_name = "draw_edit" if op == "edits" else "draw_generation"
-                        async with draw_stage(stage_name, attempt_number) as stage:
+                        stage = Stage(stage_name, attempt_number)
+                        await emit(stage_name, "started", attempt_number)
+                        try:
                             status, body_text = await request_fn(backend, req_opts, req_timeout_cap)
-                            stage.failed = status != 200
+                        except BaseException:
+                            await stage.finish(failed=True)
+                            raise
+                        if status != 200:
+                            await stage.finish(failed=True)
                 except DrawTotalTimeoutError:
                     raise
                 except (
@@ -417,15 +423,20 @@ async def run_backend_param_attempts(
                 len(body_text),
             )
             if status == 200:
-                if await reply_from_image_api_json(
-                    matcher,
-                    http_client,
-                    body_text,
-                    at_user_id=reply_at,
-                    persist_draw=(usage_key[0], usage_key[1]),
-                    finish_on_error=not still_retrying,
-                    route_backend=backend,
-                ):
+                try:
+                    sent = await reply_from_image_api_json(
+                        matcher,
+                        http_client,
+                        body_text,
+                        at_user_id=reply_at,
+                        persist_draw=(usage_key[0], usage_key[1]),
+                        finish_on_error=not still_retrying,
+                        route_backend=backend,
+                        generation_stage=stage,
+                    )
+                finally:
+                    await stage.finish(failed=True)
+                if sent:
                     logger.info(
                         format_plugin_event(
                             "draw",

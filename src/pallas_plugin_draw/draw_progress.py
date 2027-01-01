@@ -19,7 +19,15 @@ class Progress:
 
 @dataclass
 class Stage:
+    name: str
+    attempt: int | None
+    finished: bool = False
     failed: bool = False
+
+    async def finish(self, *, failed: bool = False) -> None:
+        if not self.finished:
+            self.finished = True
+            await emit(self.name, "failed" if failed else "completed", self.attempt)
 
 
 progress: ContextVar[Progress | None] = ContextVar("draw_progress", default=None)
@@ -47,11 +55,11 @@ async def emit(stage: str, status: str, attempt: int | None) -> None:
 @asynccontextmanager
 async def draw_stage(name: str, attempt: int | None = None):
     await emit(name, "started", attempt)
-    state = Stage()
+    state = Stage(name, attempt)
     try:
         yield state
     except BaseException:
         state.failed = True
         raise
     finally:
-        await emit(name, "failed" if state.failed else "completed", attempt)
+        await state.finish(failed=state.failed)
