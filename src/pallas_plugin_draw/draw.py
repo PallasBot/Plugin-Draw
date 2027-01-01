@@ -124,7 +124,9 @@ def qq_avatar_url(user_id: int) -> str:
 
 # 指明头像或佩戴/修改动作才使用头像；「给我画一只猫」仍是纯文字生图。
 _AVATAR_OWNER = r"(?P<owner>我自己|你自己|自己|牛牛|我|你)"
-_AVATAR_EXPLICIT_RE = re.compile(rf"^(?:请|麻烦)?\s*(?:给|把|用|拿|将|帮)?\s*{_AVATAR_OWNER}(?:的)?头像")
+_AVATAR_EXPLICIT_RE = re.compile(
+    rf"^(?:请|麻烦)?\s*(?:画(?:一下)?\s*)?(?:给|把|用|拿|将|帮)?\s*{_AVATAR_OWNER}(?:的)?头像"
+)
 _AVATAR_REQUEST_RE = re.compile(
     rf"^(?:请|麻烦)?\s*给\s*{_AVATAR_OWNER}\s*(?:"
     r"戴|加上|添加|换上|换个|换成|改成|改个|贴上|装上|穿上|P上|p上|"

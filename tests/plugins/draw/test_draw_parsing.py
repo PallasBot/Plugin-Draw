@@ -37,6 +37,8 @@ def test_avatar_resolution_uses_explicit_targets_without_changing_plain_generati
     sender, bot, other = 20002, 10001, 30003
     for body, expected in (
         ("给我画个圣诞帽", sender),
+        ("画我自己的头像", sender),
+        ("画自己的头像", sender),
         ("给你画个圣诞帽", bot),
         ("给牛牛戴上围巾", bot),
         ("给自己的头像加个帽子", sender),
